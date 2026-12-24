@@ -94,6 +94,32 @@ mod imp {
         fn GlobalUnlock(mem: *mut c_void) -> i32;
         fn GlobalFree(mem: *mut c_void) -> *mut c_void;
         fn GlobalSize(mem: *mut c_void) -> usize;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32GetProcessMemoryInfo(process: *mut c_void, counters: *mut MemoryCounters, size: u32) -> i32;
+    }
+
+    /// PROCESS_MEMORY_COUNTERS.
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryCounters {
+        size: u32,
+        page_faults: u32,
+        peak_working_set: usize,
+        working_set: usize,
+        rest: [usize; 6],
+    }
+
+    /// The memory this program holds in RAM now, in bytes (0 if Windows won't say).
+    pub fn working_set() -> usize {
+        let mut m = MemoryCounters::default();
+        let size = std::mem::size_of::<MemoryCounters>() as u32;
+        m.size = size;
+        // Safety: the struct is Windows' own layout and `size` is its size; the process handle
+        // is this program's own and needs no closing.
+        if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, size) } == 0 {
+            return 0;
+        }
+        m.working_set
     }
 
     type SubclassProc = unsafe extern "system" fn(Hwnd, u32, usize, isize, usize, usize) -> isize;
@@ -379,6 +405,9 @@ mod imp {
         false
     }
     pub fn copy_text_to_clipboard(_s: &str) {}
+    pub fn working_set() -> usize {
+        0
+    }
     pub fn paste_text_from_clipboard() -> Option<String> {
         None
     }
@@ -410,10 +439,16 @@ pub fn rgba_to_dib(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
     out
 }
 
-pub use imp::{Taskbar, copy_rgba_to_clipboard, copy_text_to_clipboard, paste_text_from_clipboard};
+pub use imp::{Taskbar, copy_rgba_to_clipboard, copy_text_to_clipboard, paste_text_from_clipboard, working_set};
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn windows_tells_this_programs_memory() {
+        let mb = super::working_set() >> 20;
+        assert!((1..100_000).contains(&mb), "{mb} MB");
+    }
     use super::rgba_to_dib;
 
     #[cfg(windows)]
