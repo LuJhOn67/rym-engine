@@ -312,6 +312,12 @@ impl Ui {
         self.solid(r, radius);
     }
 
+    /// A square picture cut round and turned by `angle` radians: a record.
+    pub fn record(&mut self, r: [f32; 4], angle: f32) {
+        self.push(r, [0.0, 0.0, 1.0, 1.0], [1.0; 4], [r[2] / 2.0, 2.0, angle, 0.0]);
+        self.solid(r, r[2] / 2.0);
+    }
+
     /// Notes something the rain can land on: what is seen of `r`, if it is big enough to hold water.
     fn solid(&mut self, r: [f32; 4], radius: f32) {
         let (x, y) = (r[0] + self.shift[0], r[1] + self.shift[1]);

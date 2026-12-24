@@ -16,7 +16,7 @@ struct Quad {
     @location(0) rect: vec4f,  // x, y, width, height in pixels
     @location(1) uv: vec4f,    // a letter's place in the atlas, 0 to 1 (u0, v0, u1, v1)
     @location(2) color: vec4f, // straight alpha
-    @location(3) extra: vec4f, // corner radius, kind (0 shape, 1 letter, 2 the cover, 3 a small cover), border width, 0
+    @location(3) extra: vec4f, // corner radius, kind (0 shape, 1 letter, 2 the cover, 3 a small cover), border width (a picture's turn, in radians), 0
     @location(4) clip: vec4f,  // nothing is drawn outside this (x, y, width, height)
 };
 
@@ -55,11 +55,19 @@ fn fs(v: V) -> @location(0) vec4f {
         // The cover or a small cover, in a rounded shape.
         let d = rounded(v.local, v.rect.zw, min(v.extra.x, min(v.rect.z, v.rect.w) * 0.5));
         let al = clamp(0.5 - d, 0.0, 1.0) * v.color.a;
+        // A record turns its picture about the middle.
+        var uv = v.uv;
+        if (v.extra.z != 0.0) {
+            let d = uv - 0.5;
+            let s = sin(v.extra.z);
+            let t = cos(v.extra.z);
+            uv = 0.5 + vec2f(d.x * t + d.y * s, d.y * t - d.x * s);
+        }
         var c: vec3f;
         if (v.extra.y > 2.5) {
             c = textureSampleLevel(thumbs, samp, v.uv, 0.0).rgb;
         } else {
-            c = textureSampleLevel(picture, samp, v.uv, 0.0).rgb;
+            c = textureSampleLevel(picture, samp, uv, 0.0).rgb;
         }
         return vec4f(c * al, al);
     }
