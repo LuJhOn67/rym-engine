@@ -81,6 +81,9 @@ pub fn rgb([r, g, b]: [u8; 3]) -> f32 {
 /// Added to [`flags`]: the window has edges of its own, a bevel like the capsules'.
 pub const EDGES: f32 = 8.0;
 
+/// Added to [`flags`]: the background is a chosen theme's, sent in `Uniforms::tint`.
+pub const THEMED: f32 = 16.0;
+
 /// `Uniforms::cap[3]`: 1 = sRGB surface, 2 = no colour in the background, 4 = light background
 /// (and [`EDGES`]).
 pub fn flags(srgb: bool, colour: bool, light: bool) -> f32 {
@@ -466,6 +469,17 @@ mod tests {
         assert_eq!(flags(true, false, false), 3.0);
         assert_eq!(flags(false, false, true), 6.0);
         assert_eq!(flags(true, false, true), 7.0);
+    }
+
+    /// A chosen theme's background is what the window is painted with, in its own colour.
+    #[test]
+    fn a_theme_paints_its_background() {
+        let u = Uniforms { screen: [256.0, 128.0], k: 1.0, tint: rgb([0xda, 0xd4, 0xbb]), cap: [0.0, 0.0, 0.0, flags(true, true, false) + THEMED], ..Default::default() };
+        let Some(img) = over_desk(u, Some(0)) else { return };
+        let p = img.get_pixel(128, 64).0;
+        for (got, want) in p.iter().zip([0xdau8, 0xd4, 0xbb]) {
+            assert!(got.abs_diff(want) <= 3, "painted {p:?}");
+        }
     }
 
     /// A whole frame with no window: a panel of glass, then the same with one drop in a corner,

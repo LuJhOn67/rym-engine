@@ -65,6 +65,10 @@ pub struct Ui {
     /// When true (Light Mode on pure white background), neutral white ink/surfaces flip to dark slate
     /// and dark frosted popups flip to light frosted white; covers and vivid accents stay untouched.
     pub light: bool,
+    /// A chosen theme's inks, put onto the white-on-dark drawing as it is pushed; before `light`.
+    pub colors: Option<Colors>,
+    /// What [`Ui::accent_rect`] paints with; `None`: white, like the rest.
+    pub accent: Option<[f32; 3]>,
     /// What's added from now is cut to this rectangle (x, y, width, height, in window
     /// pixels, not shifted). `None`: not cut.
     pub clip: Option<[f32; 4]>,
@@ -205,7 +209,7 @@ impl Ui {
             shield: false,
             shift: [0.0; 2],
             fade: 1.0,
-            light: false,
+            light: false, colors: None, accent: None,
             clip: None,
             obstacles: Vec::new(),
             glyphs: HashMap::new(),
@@ -276,13 +280,26 @@ impl Ui {
             x = x.round();
             y = y.round();
         }
-        let color = if self.light { adapt_light_color(color, extra[1]) } else { color };
+        let color = match self.colors {
+            Some(p) => adapt_palette(color, extra[1], &p),
+            None if self.light => adapt_light_color(color, extra[1]),
+            None => color,
+        };
         let c = self.clip.unwrap_or(NO_CLIP);
         self.quads[self.layer].push([x, y, r[2], r[3], uv[0], uv[1], uv[2], uv[3], color[0], color[1], color[2], color[3] * self.fade, extra[0], extra[1], extra[2], extra[3], c[0], c[1], c[2], c[3]]);
     }
 
     pub fn rect(&mut self, r: [f32; 4], radius: f32, color: [f32; 4]) {
         self.push(r, [0.0; 4], color, [radius, 0.0, 0.0, 0.0]);
+    }
+
+    /// A [`Ui::rect`] in the accent colour (a bar's filled part), at opacity `a`. The accent is
+    /// kept as it is: a dark one must not be taken for a popup.
+    pub fn accent_rect(&mut self, r: [f32; 4], radius: f32, a: f32) {
+        let Some([red, green, blue]) = self.accent else { return self.rect(r, radius, [1.0, 1.0, 1.0, a]) };
+        let (colors, light) = (self.colors.take(), std::mem::take(&mut self.light));
+        self.rect(r, radius, [red, green, blue, a]);
+        (self.colors, self.light) = (colors, light);
     }
 
     /// The cover in a rounded rectangle, its middle cropped to fill it. `size`: the cover's
@@ -521,7 +538,7 @@ impl Ui {
         let track = [r[0], r[1] + r[3] / 2.0 - 2.0 * k, r[2], 4.0 * k];
         self.rect(track, 2.0 * k, [0.0, 0.0, 0.0, 0.35]);
         self.rect(track, 2.0 * k, [1.0, 1.0, 1.0, 0.22]);
-        self.rect([track[0], track[1], track[2] * *value, track[3]], 2.0 * k, [1.0, 1.0, 1.0, 0.90]);
+        self.accent_rect([track[0], track[1], track[2] * *value, track[3]], 2.0 * k, 0.90);
         let knob = 14.0 * k * if self.active == Some(id) { 1.2 } else { 1.0 };
         let kx = r[0] + r[2] * *value - knob / 2.0;
         let ky = r[1] + r[3] / 2.0 - knob / 2.0;
@@ -928,6 +945,46 @@ fn step_slider(id: u64, active: &mut Option<u64>, down: bool, pressed: bool, mou
     moved
 }
 
+/// The inks of a colour theme. Its background is painted by the glass, its accent by [`Ui::accent_rect`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Colors {
+    pub text: [f32; 3],
+    /// Faint words (artists, notes).
+    pub dim: [f32; 3],
+    /// Popups and menus.
+    pub raised: [f32; 3],
+}
+
+/// Like [`adapt_light_color`], into a theme's colours: white drawing takes its ink, dark popups and
+/// dark words on light buttons take its raised colour; covers and vivid colours stay.
+fn adapt_palette(c: [f32; 4], kind: f32, p: &Colors) -> [f32; 4] {
+    let max = c[0].max(c[1]).max(c[2]);
+    let min = c[0].min(c[1]).min(c[2]);
+    if kind >= 1.5 || max - min >= 0.14 {
+        return c;
+    }
+    let luma = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let paint = |[r, g, b]: [f32; 3], a: f32| [r, g, b, a];
+    if kind > 0.5 {
+        // Words and icons. Faint white slides to the dim colour, which is already soft by itself.
+        if luma > 0.45 {
+            let t = ((c[3] - 0.45) / 0.45).clamp(0.0, 1.0);
+            let soft = (c[3] * 1.35).min(1.0);
+            paint(std::array::from_fn(|i| p.dim[i] + (p.text[i] - p.dim[i]) * t), soft + (c[3] - soft) * t)
+        } else if c[3] > 0.65 {
+            paint(p.raised, c[3])
+        } else {
+            c
+        }
+    } else if luma > 0.65 {
+        paint(p.text, c[3])
+    } else if luma < 0.25 && c[3] > 0.65 {
+        paint(p.raised, c[3])
+    } else {
+        c
+    }
+}
+
 /// Maps dark-theme neutral quads to crisp dark-on-light equivalents for Light Mode while leaving
 /// album art (`kind >= 1.5`) and saturated accents (liked heart, etc.) unchanged.
 fn adapt_light_color(c: [f32; 4], kind: f32) -> [f32; 4] {
@@ -963,6 +1020,26 @@ fn adapt_light_color(c: [f32; 4], kind: f32) -> [f32; 4] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_theme_recolours_white_drawing_and_leaves_pictures_and_colours() {
+        let p = super::Colors { text: [0.3, 0.29, 0.26], dim: [0.42, 0.4, 0.36], raised: [0.8, 0.78, 0.69] };
+        let white = |a: f32| [1.0, 1.0, 1.0, a];
+        // Solid words take the text colour, faint ones the dim colour, at least as visible as before.
+        assert_eq!(super::adapt_palette(white(1.0), 1.0, &p), [0.3, 0.29, 0.26, 1.0]);
+        let faint = super::adapt_palette(white(0.4), 1.0, &p);
+        assert_eq!(faint[..3], p.dim);
+        assert!(faint[3] >= 0.4);
+        // Dark words on a light button now sit on an ink fill: they take the raised colour.
+        assert_eq!(super::adapt_palette([0.0, 0.0, 0.0, 0.9], 1.0, &p), [0.8, 0.78, 0.69, 0.9]);
+        // Cards: white film becomes ink film, a dark popup the raised colour, a shadow stays.
+        assert_eq!(super::adapt_palette(white(0.2), 0.0, &p), [0.3, 0.29, 0.26, 0.2]);
+        assert_eq!(super::adapt_palette([0.05, 0.05, 0.08, 0.9], 0.0, &p), [0.8, 0.78, 0.69, 0.9]);
+        assert_eq!(super::adapt_palette([0.0, 0.0, 0.0, 0.3], 0.0, &p), [0.0, 0.0, 0.0, 0.3]);
+        // A cover and a red heart are left alone.
+        assert_eq!(super::adapt_palette(white(1.0), 2.0, &p), white(1.0));
+        assert_eq!(super::adapt_palette([0.9, 0.2, 0.3, 1.0], 1.0, &p), [0.9, 0.2, 0.3, 1.0]);
+    }
+
     #[test]
     fn slider_handles_quick_click_knob_edges_and_shift() {
         let r = [100.0, 50.0, 200.0, 24.0];

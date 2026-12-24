@@ -75,7 +75,7 @@ fn hash(p: vec2f) -> f32 {
 // blends vivid cover tint + soft opposing corner color pools with zero readable cover text,
 // plus optional bass-reactive Liquid Aurora motion when `u.surface > 0.001`.
 // The flags the window sends in `cap.w`: 1 = sRGB surface, 2 = song colour off, 4 = light background,
-// 8 = the window has edges (not maximized or full screen).
+// 8 = the window has edges (not maximized or full screen), 16 = the background is a theme's (in `u.tint`).
 fn surface_is_srgb() -> bool {
     return (u32(u.cap.w + 0.5) & 1u) != 0u;
 }
@@ -107,7 +107,14 @@ fn song_glow(uv: vec2f) -> vec3f {
     return base + tint * (0.48 * g1 + 0.22 * g3) + secondary * (0.40 * g2);
 }
 
+fn themed() -> bool {
+    return (u32(u.cap.w + 0.5) & 16u) != 0u;
+}
+
 fn atmosphere(p: vec2f) -> vec4f {
+    if (themed()) {
+        return vec4f(pow(unpack(u.tint), vec3f(2.2)), 1.0);
+    }
     if (light_bg()) {
         return vec4f(vec3f(0.97, 0.975, 0.985), 1.0);
     }
