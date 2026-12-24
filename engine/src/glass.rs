@@ -1,0 +1,720 @@
+//! The glass (`glass.wgsl`): the numbers it reads, its textures, its passes and the drops over
+//! them. The app owns the window and the surface, and draws its widgets with [`crate::ui::Ui`].
+//!
+//! A frame: [`Glass::write`], then [`Glass::behind`], then [`Glass::onto`] the surface's picture,
+//! then [`crate::ui::Ui::end`].
+
+use crate::{drops, ui};
+
+/// How many glass shapes the shader reads. The last one is the context menu's pane.
+pub const SHAPES: usize = 8;
+
+/// The numbers `glass.wgsl` reads every frame, in its order (`struct U`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Uniforms {
+    /// The window, in pixels.
+    pub screen: [f32; 2],
+    /// The background picture, in pixels.
+    pub bg: [f32; 2],
+    pub mouse: [f32; 2],
+    /// Blur radius, in pixels.
+    pub blur: f32,
+    /// How far the edge pulls in what's behind, in pixels.
+    pub bend: f32,
+    /// Dispersion: red and blue bend this much more and less.
+    pub disp: f32,
+    /// Width of the curved edge, in pixels.
+    pub band: f32,
+    /// Liquid glass: the bass that moves the background's light, 0 (off) to 1.
+    /// Expressive: the window's colour, see [`rgb`].
+    pub surface: f32,
+    /// How far apart two shapes start to flow together, in pixels. Above 0.
+    pub merge: f32,
+    /// 0 to 1: moves the background's glows, and the line on the song bar.
+    pub progress: f32,
+    /// The window's scale (physical pixels per logical one).
+    pub k: f32,
+    /// 0 liquid glass, 1 frosted, 2 solid, 3 solid in the tint, 4 expressive; +10 for a see-through window.
+    pub style: f32,
+    /// The app's colour, see [`rgb`].
+    pub tint: f32,
+    /// The screen behind the window: the window's corner in the monitor's pixels (x, y),
+    /// 1 when a picture is in (see `capture`), and [`flags`].
+    pub cap: [f32; 4],
+    /// x, y, width, height in pixels.
+    pub rect: [[f32; 4]; SHAPES],
+    /// Corner radius, layer (0 or 1; 2 the menu; -1 unused), icon (0 none, 1 back, 2 play,
+    /// 3 pause, 4 next), glow (0 to 1).
+    pub info: [[f32; 4]; SHAPES],
+}
+
+/// Liquid glass, no shapes: set what the app needs over this.
+impl Default for Uniforms {
+    fn default() -> Self {
+        Uniforms {
+            screen: [1.0; 2],
+            bg: [1.0; 2],
+            mouse: [-9999.0; 2],
+            blur: 6.0,
+            bend: 34.0,
+            disp: 0.08,
+            band: 34.0,
+            surface: 0.0,
+            merge: 40.0,
+            progress: 0.0,
+            k: 1.0,
+            style: 0.0,
+            tint: 0.0,
+            cap: [0.0; 4],
+            rect: [[0.0; 4]; SHAPES],
+            info: [[0.0, -1.0, 0.0, 0.0]; SHAPES],
+        }
+    }
+}
+
+/// A colour as the shader takes it in one number.
+pub fn rgb([r, g, b]: [u8; 3]) -> f32 {
+    u32::from_be_bytes([0, r, g, b]) as f32
+}
+
+/// Added to [`flags`]: the window has edges of its own, a bevel like the capsules'.
+pub const EDGES: f32 = 8.0;
+
+/// `Uniforms::cap[3]`: 1 = sRGB surface, 2 = no colour in the background, 4 = light background
+/// (and [`EDGES`]).
+pub fn flags(srgb: bool, colour: bool, light: bool) -> f32 {
+    ((srgb as u32) | (!colour as u32) << 1 | (light as u32) << 2) as f32
+}
+
+/// Where each pass may change a pixel this frame: x0, y0, x1, y1 in pixels, all zero for not drawn.
+#[derive(Default, Clone, Copy)]
+pub struct Areas {
+    /// The first layer of glass, with its shadow (gone 110 px out).
+    pub glass0: [f32; 4],
+    /// The song on a player bar (shape 1), under the second layer.
+    pub bar: [f32; 4],
+    /// The second layer of glass, with its shadow.
+    pub glass1: [f32; 4],
+    /// The text on a panel (shape 0).
+    pub text: [f32; 4],
+}
+
+/// The glass's textures and pipelines on one device.
+pub struct Glass {
+    /// 0 the background, 1 the panel's text, 2 the cover (for [`ui::Ui::new`]), 3 a 1x1
+    /// stand-in, 4 the song bar's text. Write into their textures; don't replace them.
+    pub views: [wgpu::TextureView; 5],
+    /// The screen behind the window, one texture per place of the capture ring (see `capture`).
+    pub desk_tex: Vec<wgpu::Texture>,
+    pub desk_idx: Option<usize>,
+    format: wgpu::TextureFormat,
+    uniforms: wgpu::Buffer,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    // What each pass reads as "under": nothing, the scene, the scene with the first glass layer.
+    binds: [wgpu::BindGroup; 3],
+    // The scene, and the scene with the first glass layer; their size (at least the window's).
+    targets: [wgpu::TextureView; 2],
+    room: [u32; 2],
+    scene: wgpu::RenderPipeline,
+    copy: wgpu::RenderPipeline,
+    glass: wgpu::RenderPipeline,
+    text: wgpu::RenderPipeline,
+    bar: wgpu::RenderPipeline,
+    /// The visible drops: one quad each.
+    bead: wgpu::RenderPipeline,
+    bead_buf: wgpu::Buffer,
+    /// The context menu's pane of glass, and the first half of its blur.
+    menu: wgpu::RenderPipeline,
+    menu_blur: wgpu::RenderPipeline,
+    desk_view: wgpu::TextureView,
+    desk_dummy: wgpu::TextureView,
+    // This frame, from `write`: the window, the drops, the menu's pane and how far its blur reads.
+    screen: [f32; 2],
+    drop_count: u32,
+    menu_rect: Option<[f32; 4]>,
+    reach: f32,
+}
+
+impl Glass {
+    /// For a surface of `format` and `size` pixels. The pictures: the background, the panel's
+    /// text, the cover and the song bar's text (a 1x1 [`texture`] for what the app doesn't have).
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, size: [u32; 2], [background, text, cover, bar_text]: [wgpu::TextureView; 4]) -> Glass {
+        let stand_in = texture(device, queue, 1, 1, wgpu::TextureFormat::Rgba8Unorm, &[0; 4]);
+        let views = [background, text, cover, stand_in, bar_text];
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::MirrorRepeat,
+            address_mode_v: wgpu::AddressMode::MirrorRepeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: size_of::<Uniforms>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let layout = glass_layout(device);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(include_str!("glass.wgsl").into()) });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let pipeline = |fs: &str, blend| screen_pipeline(device, &pl, &shader, format, fs, blend);
+        let over = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+        let (scene, copy, glass, text) = (pipeline("fs_scene", None), pipeline("fs_copy", None), pipeline("fs_glass", over), pipeline("fs_text", over));
+        let bar = pipeline("fs_bar", over);
+        let (menu_blur, menu) = (pipeline("fs_menu_blur", None), pipeline("fs_menu", over));
+        let bead = bead_pipeline(device, &pl, &shader, format);
+        let bead_buf = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (drops::MAX_INSTANCES * 16) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let desk_dummy = views[3].clone();
+        // Until `fit` makes the in-between textures, every pass reads the stand-in.
+        let first = make_bind((device, &layout, &uniforms, &sampler, &views, &desk_dummy), &views[3]);
+        let mut g = Glass {
+            binds: [first.clone(), first.clone(), first],
+            targets: [views[3].clone(), views[3].clone()],
+            room: [0, 0],
+            views,
+            desk_tex: Vec::new(),
+            desk_idx: None,
+            format,
+            uniforms,
+            layout,
+            sampler,
+            scene,
+            copy,
+            glass,
+            text,
+            bar,
+            bead,
+            bead_buf,
+            menu,
+            menu_blur,
+            desk_view: desk_dummy.clone(),
+            desk_dummy,
+            screen: [0.0; 2],
+            drop_count: 0,
+            menu_rect: None,
+            reach: 0.0,
+        };
+        g.fit(device, size[0], size[1]);
+        g
+    }
+
+    /// The window's size changed: the in-between textures are remade only when it outgrows them
+    /// or shrinks well below them (in 256 px steps).
+    pub fn fit(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        let (w, h) = (width.max(1), height.max(1));
+        let [rw, rh] = self.room;
+        if w <= rw && h <= rh && w * 2 > rw && h * 2 > rh {
+            return;
+        }
+        self.room = [w.div_ceil(256) * 256, h.div_ceil(256) * 256];
+        let target = || {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d { width: self.room[0], height: self.room[1], depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        self.targets = [target(), target()];
+        self.rebind(device);
+    }
+
+    /// The glass reads the newest picture of the screen behind the window (or a 1x1 stand-in).
+    pub fn set_desk(&mut self, device: &wgpu::Device, idx: Option<usize>) {
+        self.desk_idx = idx;
+        self.desk_view = match idx.and_then(|i| self.desk_tex.get(i)) {
+            Some(t) => t.create_view(&Default::default()),
+            None => self.desk_dummy.clone(),
+        };
+        self.rebind(device);
+    }
+
+    fn rebind(&mut self, device: &wgpu::Device) {
+        let parts = (device, &self.layout, &self.uniforms, &self.sampler, &self.views, &self.desk_view);
+        self.binds = [make_bind(parts, &self.views[3]), make_bind(parts, &self.targets[0]), make_bind(parts, &self.targets[1])];
+    }
+
+    /// This frame's numbers and drops (see [`drops::Drops::instances`]).
+    pub fn write(&mut self, queue: &wgpu::Queue, u: &Uniforms, drops: &[[f32; 4]]) {
+        let drops = &drops[..drops.len().min(drops::MAX_INSTANCES)];
+        self.screen = u.screen;
+        self.drop_count = drops.len() as u32;
+        self.menu_rect = (u.info[SHAPES - 1][1] == 2.0).then(|| u.rect[SHAPES - 1]);
+        self.reach = u.bend + 24.0 * u.k;
+        queue.write_buffer(&self.bead_buf, 0, bytemuck::cast_slice(drops));
+        queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(u));
+    }
+
+    /// A drop shows what is under it, and the menu's glass what is under the menu (buttons and
+    /// covers included): with either, the frame is put together in the first in-between texture;
+    /// without, straight onto the window.
+    fn offscreen(&self) -> bool {
+        self.drop_count > 0 || self.menu_rect.is_some()
+    }
+
+    fn pass(&self, enc: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, bind: &wgpu::BindGroup, draws: &[(&wgpu::RenderPipeline, u32, [f32; 4])]) {
+        let [sw, sh] = self.screen;
+        let mut pass = begin(enc, target);
+        pass.set_bind_group(0, bind, &[]);
+        for (p, layer, [x0, y0, x1, y1]) in draws {
+            let (x0, y0) = (x0.max(0.0) as u32, y0.max(0.0) as u32);
+            let (x1, y1) = (x1.min(sw).ceil() as u32, y1.min(sh).ceil() as u32);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+            pass.set_pipeline(p);
+            pass.draw(0..3, *layer..*layer + 1);
+        }
+    }
+
+    /// The last pass over the glass: the second layer and the panel's text.
+    fn front(&self, enc: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, areas: &Areas) {
+        let whole = [0.0, 0.0, self.screen[0], self.screen[1]];
+        self.pass(enc, target, &self.binds[2], &[(&self.copy, 0, whole), (&self.glass, 1, areas.glass1), (&self.text, 0, areas.text)]);
+    }
+
+    /// The first half of a frame: the background, the app's content (which the glass bends),
+    /// and the glass.
+    pub fn behind(&self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, ui: &mut ui::Ui, areas: &Areas) {
+        let whole = [0.0, 0.0, self.screen[0], self.screen[1]];
+        let room = [self.room[0] as f32, self.room[1] as f32];
+        self.pass(enc, &self.targets[0], &self.binds[0], &[(&self.scene, 0, whole)]);
+        ui.render(device, queue, enc, &self.targets[0], room, ui::CONTENT);
+        self.pass(enc, &self.targets[1], &self.binds[1], &[(&self.copy, 0, whole), (&self.glass, 0, areas.glass0), (&self.bar, 0, areas.bar)]);
+        if !self.offscreen() {
+            return;
+        }
+        self.front(enc, &self.targets[0], areas);
+        ui.render(device, queue, enc, &self.targets[0], room, ui::OVER);
+        // The menu's blur across, into the second texture (nothing reads it after this).
+        if let Some([x, y, w, h]) = self.menu_rect {
+            let m = self.reach;
+            self.pass(enc, &self.targets[1], &self.binds[1], &[(&self.menu_blur, 0, [x - m, y - m, x + w + m, y + h + m])]);
+        }
+    }
+
+    /// The rest of the frame, onto `target` (the surface's picture, or another of the same format
+    /// and size, for a screenshot).
+    pub fn onto(&self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, ui: &mut ui::Ui, areas: &Areas, target: &wgpu::TextureView) {
+        if self.offscreen() {
+            // The frame, the drops on it, the menu's pane (over the drops, which would show
+            // what's under it sharp).
+            let mut pass = begin(enc, target);
+            pass.set_bind_group(0, &self.binds[1], &[]);
+            pass.set_pipeline(&self.copy);
+            pass.draw(0..3, 0..1);
+            if self.drop_count > 0 {
+                pass.set_pipeline(&self.bead);
+                pass.set_vertex_buffer(0, self.bead_buf.slice(..));
+                pass.draw(0..6, 0..self.drop_count);
+            }
+            if self.menu_rect.is_some() {
+                pass.set_bind_group(0, &self.binds[2], &[]);
+                pass.set_pipeline(&self.menu);
+                pass.draw(0..3, 0..1);
+            }
+        } else {
+            self.front(enc, target, areas);
+            ui.render(device, queue, enc, target, self.screen, ui::OVER);
+        }
+        ui.render(device, queue, enc, target, self.screen, ui::MENU);
+    }
+}
+
+/// A render pass over `target`, cleared to see-through.
+fn begin<'e>(enc: &'e mut wgpu::CommandEncoder, target: &wgpu::TextureView) -> wgpu::RenderPass<'e> {
+    enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: None,
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+        })],
+        ..Default::default()
+    })
+}
+
+pub(crate) fn make_bind(g: (&wgpu::Device, &wgpu::BindGroupLayout, &wgpu::Buffer, &wgpu::Sampler, &[wgpu::TextureView; 5], &wgpu::TextureView), under: &wgpu::TextureView) -> wgpu::BindGroup {
+    let (device, layout, uniforms, sampler, views, desk) = g;
+    let view = |binding, v| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(v) };
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
+            view(1, &views[0]),
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
+            view(3, &views[1]),
+            view(4, &views[2]),
+            view(5, under),
+            view(6, &views[4]),
+            view(7, desk),
+        ],
+    })
+}
+
+/// What every pass of `glass.wgsl` binds: the numbers, the pictures and the sampler.
+pub(crate) fn glass_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None };
+    let texture = wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false };
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            // The drops' corners need the window's size, so the vertex stage reads the numbers too.
+            wgpu::BindGroupLayoutEntry { visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ..entry(0, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }) },
+            entry(1, texture),
+            entry(2, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+            entry(3, texture),
+            entry(4, texture),
+            entry(5, texture),
+            entry(6, texture),
+            entry(7, texture),
+        ],
+    })
+}
+
+/// The visible drops: one instance (x, y, radius, stretch) each, drawn over what is there.
+pub(crate) fn bead_pipeline(device: &wgpu::Device, pl: &wgpu::PipelineLayout, shader: &wgpu::ShaderModule, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: None,
+        layout: Some(pl),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_bead"),
+            buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 16, step_mode: wgpu::VertexStepMode::Instance, attributes: &wgpu::vertex_attr_array![0 => Float32x4] })],
+            compilation_options: Default::default(),
+        },
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_bead"),
+            targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+            compilation_options: Default::default(),
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// A pipeline that shades the window with `fs` (one triangle covering it).
+fn screen_pipeline(device: &wgpu::Device, pl: &wgpu::PipelineLayout, shader: &wgpu::ShaderModule, format: wgpu::TextureFormat, fs: &str, blend: Option<wgpu::BlendState>) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: None,
+        layout: Some(pl),
+        vertex: wgpu::VertexState { module: shader, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(fs),
+            targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
+            compilation_options: Default::default(),
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// A picture as a texture the shader reads (`data` is `w * h` pixels of 4 bytes).
+pub fn texture(device: &wgpu::Device, queue: &wgpu::Queue, w: u32, h: u32, format: wgpu::TextureFormat, data: &[u8]) -> wgpu::TextureView {
+    let t = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo { texture: &t, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        data,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    t.create_view(&Default::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_numbers_are_the_size_and_order_the_shader_reads() {
+        assert_eq!(size_of::<Uniforms>(), 336);
+        assert_eq!(std::mem::offset_of!(Uniforms, cap), 64);
+        assert_eq!(std::mem::offset_of!(Uniforms, rect), 80);
+        assert_eq!(std::mem::offset_of!(Uniforms, info), 208);
+        assert!(Uniforms::default().info.iter().all(|i| i[1] == -1.0), "unused shapes are on no layer");
+        assert_eq!(rgb([1, 2, 3]), 66051.0);
+    }
+
+    #[test]
+    fn shader_flags_carry_srgb_and_song_colour_independently() {
+        assert_eq!(flags(false, true, false), 0.0);
+        assert_eq!(flags(true, true, false), 1.0);
+        assert_eq!(flags(false, false, false), 2.0);
+        assert_eq!(flags(true, false, false), 3.0);
+        assert_eq!(flags(false, false, true), 6.0);
+        assert_eq!(flags(true, false, true), 7.0);
+    }
+
+    /// A whole frame with no window: a panel of glass, then the same with one drop in a corner,
+    /// which takes the other path (put together off screen first). `GLASS_PREVIEW=out.png` keeps
+    /// the picture. Skipped where the machine has no graphics card.
+    #[test]
+    fn a_frame_is_the_same_put_together_on_or_off_screen() {
+        const W: u32 = 512; // a multiple of 64, so the rows read back without padding
+        const H: u32 = 320;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else { return };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else { return };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let blank = || texture(&device, &queue, 1, 1, wgpu::TextureFormat::Rgba8Unorm, &[0; 4]);
+        let mut glass = Glass::new(&device, &queue, format, [W, H], [blank(), blank(), blank(), blank()]);
+        let mut ui = ui::Ui::new(&device, format, &glass.views[2]);
+        let panel = [100.0, 80.0, 300.0, 160.0];
+        let mut u = Uniforms { screen: [W as f32, H as f32], tint: rgb([70, 90, 200]), cap: [0.0, 0.0, 0.0, flags(true, true, false)], ..Default::default() };
+        (u.rect[0], u.info[0]) = (panel, [36.0, 0.0, 0.0, 0.0]);
+        let areas = Areas { glass0: [0.0, 0.0, W as f32, H as f32], ..Default::default() };
+
+        let mut shoot = |drops: &[[f32; 4]]| {
+            ui.begin(1.0);
+            ui.layer = ui::CONTENT;
+            ui.rect([60.0, 60.0, 120.0, 120.0], 60.0, [0.95, 0.35, 0.45, 1.0]);
+            ui.layer = ui::OVER;
+            ui.rect([200.0, 140.0, 100.0, 40.0], 10.0, [1.0, 1.0, 1.0, 0.5]);
+            glass.write(&queue, &u, drops);
+            let size = wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 };
+            let target = device.create_texture(&wgpu::TextureDescriptor { label: None, size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[] });
+            let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (W * H * 4) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+            let view = target.create_view(&Default::default());
+            let mut enc = device.create_command_encoder(&Default::default());
+            glass.behind(&device, &queue, &mut enc, &mut ui, &areas);
+            glass.onto(&device, &queue, &mut enc, &mut ui, &areas, &view);
+            ui.end();
+            enc.copy_texture_to_buffer(target.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &read, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 4), rows_per_image: Some(H) } }, size);
+            queue.submit([enc.finish()]);
+            read.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            image::RgbaImage::from_raw(W, H, read.slice(..).get_mapped_range().unwrap().to_vec()).unwrap()
+        };
+        let direct = shoot(&[]);
+        let composed = shoot(&[[20.0, 20.0, 6.0, 1.0]]);
+        let error = pollster::block_on(scope.pop());
+        assert!(error.is_none(), "{error:?}");
+        if let Some(out) = std::env::var_os("GLASS_PREVIEW") {
+            composed.save(out).unwrap();
+        }
+
+        assert!(direct.pixels().all(|p| p.0[3] == 255), "an opaque window");
+        assert_ne!(direct.get_pixel(250, 100), direct.get_pixel(470, 100), "the glass looks like the bare background");
+        assert_ne!(direct.get_pixel(20, 20), composed.get_pixel(20, 20), "the drop is not drawn");
+        let away = |img: &image::RgbaImage| image::imageops::crop_imm(img, 50, 0, W - 50, H).to_image();
+        let differ = away(&direct).iter().zip(away(&composed).iter()).filter(|(a, b)| a.abs_diff(**b) > 1).count();
+        assert_eq!(differ, 0, "the two paths draw different frames");
+    }
+
+    /// The glass context menu, drawn off screen over rows of white words. Nothing sharp may come
+    /// through it, and it stays dark enough for its own white words (light enough in Light Mode).
+    /// `MENU_PREVIEW=out.png cargo test --release glass_menu` saves a picture of it.
+    #[test]
+    fn a_glass_menu_hides_what_is_under_it() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else { return };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default())) else { return };
+        let (w, h, format) = (640u32, 768u32, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC;
+        let tex = || device.create_texture(&wgpu::TextureDescriptor { label: None, size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] });
+        let (frame, across, out) = (tex(), tex(), tex());
+        let (frame_view, across_view, out_view) = (frame.create_view(&Default::default()), across.create_view(&Default::default()), out.create_view(&Default::default()));
+        let read = |t: &wgpu::Texture| {
+            let buf = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (w * h * 4) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_texture_to_buffer(t.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) } }, size);
+            queue.submit([enc.finish()]);
+            buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            image::RgbaImage::from_raw(w, h, buf.slice(..).get_mapped_range().unwrap().to_vec()).unwrap()
+        };
+        let dummy = texture(&device, &queue, 1, 1, wgpu::TextureFormat::Rgba8Unorm, &[0; 4]);
+        let mut ui = ui::Ui::new(&device, format, &dummy);
+        let mut fonts = cosmic_text::FontSystem::new();
+        ui.begin(1.5);
+        ui.layer = ui::CONTENT;
+        for i in 0..20 {
+            ui.text(&mut fonts, "أغنية عنوانها طويل — A SONG WITH A LONG TITLE 1234567890", 12.0, 8.0 + 38.0 * i as f32, 24.0, [1.0; 4], 620.0);
+        }
+        let items = ["تشغيل الآن", "تشغيل تالي (انتظار)", "بدء راديو", "إعجاب ♥", "مشاهدة الفيديو", "صفحة الفنان", "صفحة الألبوم", "تنزيل للأوفلاين", "نسخ الاسم", "Recommend more", "Don't recommend"];
+        ui.menu(&mut fonts, [90.0, 60.0], [w as f32, h as f32], &items, true);
+        let card = ui.menu_card.expect("a glass menu says where its pane goes");
+
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 336, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
+        let layout = glass_layout(&device);
+        let views = std::array::from_fn(|_| dummy.clone());
+        let [bind, bind_across] = [&frame_view, &across_view].map(|under| make_bind((&device, &layout, &uniforms, &sampler, &views, &dummy), under));
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(include_str!("glass.wgsl").into()) });
+        let copy = screen_pipeline(&device, &pl, &shader, format, "fs_copy", None);
+        let blur = screen_pipeline(&device, &pl, &shader, format, "fs_menu_blur", None);
+        let glass = screen_pipeline(&device, &pl, &shader, format, "fs_menu", Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
+        let draw = |enc: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, clear: wgpu::Color, pipelines: &[(&wgpu::RenderPipeline, &wgpu::BindGroup)]| {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: target, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store } })],
+                ..Default::default()
+            });
+            for (p, bind) in pipelines {
+                pass.set_bind_group(0, *bind, &[]);
+                pass.set_pipeline(p);
+                pass.draw(0..3, 0..1);
+            }
+        };
+        // The dark window with its words.
+        let mut enc = device.create_command_encoder(&Default::default());
+        draw(&mut enc, &frame_view, wgpu::Color { r: 0.01, g: 0.012, b: 0.02, a: 1.0 }, &[]);
+        ui.render(&device, &queue, &mut enc, &frame_view, [w as f32, h as f32], ui::CONTENT);
+        queue.submit([enc.finish()]);
+        let behind = read(&frame);
+        // Inside the pane, away from its rim.
+        let inside = |img: &image::RgbaImage| {
+            let (x0, y0) = ((card[0] + 30.0) as u32, (card[1] + 30.0) as u32);
+            let (x1, y1) = ((card[0] + card[2] - 30.0) as u32, (card[1] + card[3] - 30.0) as u32);
+            let lum: Vec<(u32, u32)> = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).map(|(x, y)| {
+                let p = img.get_pixel(x, y).0;
+                (((p[0] as u32 * 2 + p[1] as u32 * 5 + p[2] as u32) / 8), p[3] as u32)
+            }).collect();
+            let min = lum.iter().map(|l| l.0).min().unwrap();
+            let max = lum.iter().map(|l| l.0).max().unwrap();
+            let mean = lum.iter().map(|l| l.0).sum::<u32>() / lum.len() as u32;
+            (min, max, mean, lum.iter().map(|l| l.1).min().unwrap())
+        };
+        let (min, max, ..) = inside(&behind);
+        assert!(max - min > 150, "the words behind are bright on dark ({min}..{max})");
+        for (flags, light) in [(0.0f32, false), (4.0, true)] {
+            let mut u = [0.0f32; 84];
+            (u[0], u[1], u[2], u[3], u[4], u[5]) = (w as f32, h as f32, 1.0, 1.0, -1000.0, -1000.0);
+            (u[6], u[7], u[13], u[14], u[19]) = (1.83, 17.0, 1.5, 10.0, flags);
+            u[20 + 7 * 4..20 + 8 * 4].copy_from_slice(&card);
+            u[52 + 7 * 4..52 + 7 * 4 + 2].copy_from_slice(&[27.0, 2.0]);
+            queue.write_buffer(&uniforms, 0, bytemuck::cast_slice(&u));
+            let mut enc = device.create_command_encoder(&Default::default());
+            draw(&mut enc, &across_view, wgpu::Color::TRANSPARENT, &[(&blur, &bind)]);
+            draw(&mut enc, &out_view, wgpu::Color::TRANSPARENT, &[(&copy, &bind), (&glass, &bind_across)]);
+            queue.submit([enc.finish()]);
+            let pane = read(&out);
+            let (min, max, mean, alpha) = inside(&pane);
+            assert_eq!(alpha, 255, "nothing shows through sharp");
+            assert!(max - min < 48, "the words behind are only a soft shade ({min}..{max}, light {light})");
+            assert!(if light { mean > 200 } else { mean < 90 }, "the pane suits its words (mean {mean}, light {light})");
+            assert_eq!(pane.get_pixel(w - 2, h - 2), behind.get_pixel(w - 2, h - 2), "far from the menu nothing changes");
+            // The finished menu, words and all, to look at.
+            if let Some(path) = std::env::var_os("MENU_PREVIEW").filter(|_| !light) {
+                let mut enc = device.create_command_encoder(&Default::default());
+                ui.render(&device, &queue, &mut enc, &out_view, [w as f32, h as f32], ui::MENU);
+                queue.submit([enc.finish()]);
+                read(&out).save(path).unwrap();
+            }
+        }
+    }
+    /// The window over a desktop of coloured checks (or one flat grey), as the live screen: a frame for given numbers.
+    /// `None` where there is no graphics card.
+    fn over_desk(u: Uniforms, flat: Option<u8>) -> Option<image::RgbaImage> {
+        let [w, h] = [u.screen[0] as u32, u.screen[1] as u32]; // a width that is a multiple of 64
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let blank = || texture(&device, &queue, 1, 1, wgpu::TextureFormat::Rgba8Unorm, &[0; 4]);
+        let mut glass = Glass::new(&device, &queue, format, [w, h], [blank(), blank(), blank(), blank()]);
+        let mut ui = ui::Ui::new(&device, format, &glass.views[2]);
+        let checks: Vec<u8> = (0..h)
+            .flat_map(|y| (0..w).flat_map(move |x| if let Some(v) = flat { [v, v, v, 255] } else { [if (x / 24) % 2 == 0 { 235 } else { 30 }, if (y / 24) % 2 == 0 { 200 } else { 40 }, 120, 255] }))
+            .collect();
+        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        let desk = device.create_texture(&wgpu::TextureDescriptor { label: None, size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) };
+        queue.write_texture(desk.as_image_copy(), &checks, layout, size);
+        glass.desk_tex = vec![desk];
+        glass.set_desk(&device, Some(0));
+        ui.begin(1.0);
+        glass.write(&queue, &u, &[]);
+        let target = device.create_texture(&wgpu::TextureDescriptor { label: None, size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[] });
+        let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (w * h * 4) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let view = target.create_view(&Default::default());
+        let mut enc = device.create_command_encoder(&Default::default());
+        let areas = Areas { glass0: [0.0, 0.0, w as f32, h as f32], ..Default::default() };
+        glass.behind(&device, &queue, &mut enc, &mut ui, &areas);
+        glass.onto(&device, &queue, &mut enc, &mut ui, &areas, &view);
+        ui.end();
+        enc.copy_texture_to_buffer(target.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &read, layout }, size);
+        queue.submit([enc.finish()]);
+        read.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        image::RgbaImage::from_raw(w, h, read.slice(..).get_mapped_range().unwrap().to_vec())
+    }
+
+    /// How many pixels of `[x, y, width, height]` differ plainly between two frames.
+    fn moved(a: &image::RgbaImage, b: &image::RgbaImage, [x, y, w, h]: [u32; 4]) -> u32 {
+        (x..x + w).flat_map(|i| (y..y + h).map(move |j| (i, j))).filter(|&(i, j)| (0..3).any(|c| a.get_pixel(i, j).0[c].abs_diff(b.get_pixel(i, j).0[c]) > 12)).count() as u32
+    }
+
+    fn live(bend: f32, more: f32) -> Uniforms {
+        Uniforms { screen: [768.0, 256.0], k: 1.5, blur: 2.3, bend, disp: 0.19, band: 51.0, style: 10.0, cap: [0.0, 0.0, 1.0, flags(true, true, false) + more], ..Default::default() }
+    }
+
+    /// Over the live screen, the Refraction slider has to show in the middle of a capsule, not only
+    /// along its rim: that is most of what there is to look at.
+    #[test]
+    fn the_refraction_slider_bends_the_middle_of_a_capsule_too() {
+        // The player's bottom capsule at 150%.
+        let capsule = |bend| {
+            let mut u = live(bend, 0.0);
+            (u.rect[0], u.info[0]) = ([60.0, 70.0, 648.0, 105.0], [52.5, 0.0, 0.0, 0.0]);
+            over_desk(u, None)
+        };
+        let (Some(flat), Some(bent)) = (capsule(0.0), capsule(120.0)) else { return };
+        // The capsule's middle, well inside the rim.
+        let changed = moved(&flat, &bent, [150, 112, 468, 22]);
+        assert!(changed > 468 * 22 / 4, "only {changed} of {} pixels in the middle moved", 468 * 22);
+    }
+
+    /// The window's edges are a bevel like the capsules': they bend the screen behind, and the
+    /// middle of the window is left alone. Off (maximized, full screen) there is no edge at all.
+    /// `EDGE_PREVIEW=out.png` keeps the picture.
+    #[test]
+    fn the_window_edges_bend_the_screen_behind() {
+        // `straight` has the edge's light and clearness but no bending, so only the bend tells them apart.
+        let (Some(off), Some(straight), Some(on)) = (over_desk(live(80.0, 0.0), None), over_desk(live(0.0, EDGES), None), over_desk(live(20.0, EDGES), None)) else { return };
+        if let Some(out) = std::env::var_os("EDGE_PREVIEW") {
+            on.save(out).unwrap();
+        }
+        for side in [[0, 40, 12, 176], [756, 40, 12, 176], [40, 0, 688, 12], [40, 244, 688, 12]] {
+            let changed = moved(&straight, &on, side);
+            assert!(changed > side[2] * side[3] / 4, "only {changed} pixels moved along {side:?}");
+        }
+        assert_eq!(moved(&off, &on, [60, 60, 648, 136]), 0, "the middle of the window changed");
+        // Round corners: outside them the window isn't there.
+        assert_eq!((on.get_pixel(1, 1).0[3], off.get_pixel(1, 1).0[3]), (0, 255), "the corner");
+        // The title bar's white text sits on the bevel: over a white window it must stay readable.
+        let title = |img: image::RgbaImage| (100..668).map(|x| (15..27).map(|y| img.get_pixel(x, y).0[1] as u32).sum::<u32>()).sum::<u32>() / (568 * 12);
+        let (plain, edged) = (title(over_desk(live(20.0, 0.0), Some(255)).unwrap()), title(over_desk(live(20.0, EDGES), Some(255)).unwrap()));
+        assert!(edged < plain + 20, "behind the title: {plain} without edges, {edged} with");
+        // Over a dark window the edges must not turn into a white frame.
+        let dark = over_desk(live(20.0, EDGES), Some(0)).unwrap();
+        let brightest = (0..25).flat_map(|d| [dark.get_pixel(d, 128), dark.get_pixel(767 - d, 128), dark.get_pixel(384, d), dark.get_pixel(384, 255 - d)]).map(|p| p.0[1]).max().unwrap();
+        assert!(brightest < 70, "the edge over black is {brightest} of 255");
+    }
+}
