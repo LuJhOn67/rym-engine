@@ -25,8 +25,9 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, HMODULE, LUID, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
@@ -98,43 +99,87 @@ impl Drop for Capture {
     }
 }
 
+/// A capture on its way: [`Starting::poll`] it until it answers.
+pub struct Starting {
+    rx: Receiver<Result<Started, String>>,
+    /// The capture to be; None once it has been handed over.
+    cap: Option<Capture>,
+    deadline: Instant,
+}
+
+impl Starting {
+    /// Runs `work` on the capture thread and returns at once. `work` gets the sender for its
+    /// answer, the flags and counters it shares with the [`Capture`], and calls `wake` itself.
+    fn launch(work: impl FnOnce(Sender<Result<Started, String>>, Shared) + Send + 'static) -> Result<Starting, String> {
+        let shared = Shared::default();
+        let theirs = shared.clone();
+        let (tx, rx) = channel();
+        let join = std::thread::Builder::new().name("rym-capture".into()).spawn(move || work(tx, theirs)).map_err(|e| e.to_string())?;
+        let Shared { stop, published, total, window, restart } = shared;
+        let cap = Capture { stop, published, total, window, restart, join: Some(join), handles: [0; RING], size: [0; 2], origin: [0; 2] };
+        Ok(Starting { rx, cap: Some(cap), deadline: Instant::now() + Duration::from_secs(5) })
+    }
+
+    /// None while it is still starting. Answers once; drop it after that.
+    pub fn poll(&mut self) -> Option<Result<Capture, String>> {
+        match self.rx.try_recv() {
+            // The handles move to the Capture; zeros are left behind for Started's drop.
+            Ok(Ok(mut started)) => self.cap.take().map(|mut c| {
+                c.handles = std::mem::take(&mut started.handles);
+                (c.size, c.origin) = (started.size, started.origin);
+                Ok(c)
+            }),
+            Ok(Err(e)) => Some(Err(e)),
+            Err(TryRecvError::Disconnected) => Some(Err("the capture thread stopped".into())),
+            Err(TryRecvError::Empty) if Instant::now() >= self.deadline => Some(Err("capture did not start in 5 s".into())),
+            Err(TryRecvError::Empty) => None,
+        }
+    }
+
+    /// When [`Starting::poll`] gives up: the window wakes then, in case nothing else did.
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+}
+
+// Given up (switched off, or too slow): told to stop, never waited for.
+impl Drop for Starting {
+    fn drop(&mut self) {
+        if let Some(c) = &mut self.cap {
+            c.stop.store(true, Ordering::Relaxed);
+            c.join.take();
+        }
+    }
+}
+
+/// What the capture thread and the drawing both hold.
+#[derive(Clone, Default)]
+struct Shared {
+    stop: Arc<AtomicBool>,
+    published: Arc<AtomicUsize>,
+    total: Arc<AtomicUsize>,
+    window: Arc<[AtomicI32; 4]>,
+    restart: Arc<AtomicBool>,
+}
+
 impl Capture {
     /// Starts looking at the monitor that has the point `at` (desktop pixels), on the adapter with
-    /// this `luid`. `wake` is called (from the capture thread) when the window should be drawn again.
-    pub fn start(luid: (u32, i32), at: (i32, i32), wake: impl Fn() + Send + 'static) -> Result<Capture, String> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let published = Arc::new(AtomicUsize::new(0));
-        let window = Arc::new([AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)]);
-        let restart = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = std::sync::mpsc::channel::<Result<Started, String>>();
-        let total = Arc::new(AtomicUsize::new(0));
-        let (s, p, w, n, r) = (stop.clone(), published.clone(), window.clone(), total.clone(), restart.clone());
-        let join = std::thread::Builder::new()
-            .name("rym-capture".into())
-            .spawn(move || unsafe {
-                match Worker::new(luid, at) {
-                    Ok(mut worker) => {
-                        let _ = tx.send(Ok(Started { handles: worker.handles, size: worker.size, origin: worker.origin }));
-                        worker.run(&s, &p, &n, &w, &r, &wake);
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
-                    }
+    /// this `luid`, without waiting for it. `wake` is called (from the capture thread) once it has
+    /// started or failed, and then when the window should be drawn again.
+    pub fn start(luid: (u32, i32), at: (i32, i32), wake: impl Fn() + Send + 'static) -> Result<Starting, String> {
+        Starting::launch(move |tx, s| unsafe {
+            match Worker::new(luid, at) {
+                Ok(mut worker) => {
+                    let _ = tx.send(Ok(Started { handles: worker.handles, size: worker.size, origin: worker.origin }));
+                    wake();
+                    worker.run(&s.stop, &s.published, &s.total, &s.window, &s.restart, &wake);
                 }
-            })
-            .map_err(|e| e.to_string())?;
-        match rx.recv_timeout(Duration::from_secs(5)) {
-            // The handles move to the Capture; zeros are left behind for Started's drop.
-            Ok(Ok(mut started)) => Ok(Capture { stop, published, total, window, restart, join: Some(join), handles: std::mem::take(&mut started.handles), size: started.size, origin: started.origin }),
-            Ok(Err(e)) => {
-                let _ = join.join();
-                Err(e)
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    wake();
+                }
             }
-            Err(_) => {
-                stop.store(true, Ordering::Relaxed);
-                Err("capture did not start in 5 s".into())
-            }
-        }
+        })
     }
 
     /// The window's box in desktop pixels (the capture turns it into the monitor's own).
@@ -196,6 +241,18 @@ pub fn adapter_luid(device: &wgpu::Device) -> Option<(u32, i32)> {
         let hal = device.as_hal::<wgpu::hal::api::Dx12>()?;
         let l = hal.raw_device().GetAdapterLuid();
         Some((l.LowPart, l.HighPart))
+    }
+}
+
+/// Sleeps `time`, or until the capture is told to stop: dropping it waits for this thread.
+fn nap(stop: &AtomicBool, time: Duration) {
+    let end = Instant::now() + time;
+    while !stop.load(Ordering::Relaxed) {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
     }
 }
 
@@ -327,7 +384,7 @@ impl Worker {
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
                 Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
                     // A mode change, the lock screen, a full-screen game: look again in a moment.
-                    std::thread::sleep(Duration::from_millis(250));
+                    nap(stop, Duration::from_millis(250));
                     if let Ok(d) = Self::duplicate(&self.output, &self.device) {
                         self.dupl = d;
                         lost = 0;
@@ -338,7 +395,7 @@ impl Worker {
                             restart.store(true, Ordering::Relaxed);
                             wake();
                         }
-                        std::thread::sleep(Duration::from_millis(750));
+                        nap(stop, Duration::from_millis(750));
                     }
                 }
                 Err(_) => std::thread::sleep(Duration::from_millis(100)),
@@ -384,9 +441,16 @@ pub fn selftest() {
     let frames = Arc::new(AtomicUsize::new(0));
     let f = frames.clone();
     let t0 = std::time::Instant::now();
-    let cap = match Capture::start(luid, (100, 100), move || {
+    let started = Capture::start(luid, (100, 100), move || {
         f.fetch_add(1, Ordering::Relaxed);
-    }) {
+    })
+    .and_then(|mut s| loop {
+        if let Some(r) = s.poll() {
+            break r;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    });
+    let cap = match started {
         Ok(c) => c,
         Err(e) => {
             println!("capture failed: {e}");
@@ -473,5 +537,47 @@ mod tests {
         for name in &names {
             assert!(unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, name) }.is_err(), "{name} was left open");
         }
+    }
+
+    #[test]
+    fn a_wait_ends_as_soon_as_the_capture_is_told_to_stop() {
+        let stop = AtomicBool::new(true);
+        let t = Instant::now();
+        nap(&stop, Duration::from_secs(5));
+        assert!(t.elapsed() < Duration::from_millis(200), "slept {:?}", t.elapsed());
+        stop.store(false, Ordering::Relaxed);
+        let t = Instant::now();
+        nap(&stop, Duration::from_millis(120));
+        assert!(t.elapsed() >= Duration::from_millis(120), "woke early: {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_slow_start_does_not_hold_the_caller() {
+        let t = Instant::now();
+        let mut starting = Starting::launch(|tx, _| {
+            std::thread::sleep(Duration::from_millis(600));
+            let _ = tx.send(Err("no screen".into()));
+        })
+        .unwrap();
+        assert!(t.elapsed() < Duration::from_millis(300), "launch waited {:?}", t.elapsed());
+        assert!(starting.poll().is_none());
+        std::thread::sleep(Duration::from_millis(900));
+        assert_eq!(starting.poll().and_then(Result::err).as_deref(), Some("no screen"));
+    }
+
+    #[test]
+    fn a_start_that_takes_too_long_is_given_up_and_told_to_stop() {
+        let (seen, saw) = channel();
+        let mut starting = Starting::launch(move |_tx, s| {
+            while !s.stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = seen.send(());
+        });
+        let starting = starting.as_mut().unwrap();
+        starting.deadline = Instant::now();
+        assert!(starting.poll().is_some_and(|r| r.is_err()));
+        drop(std::mem::replace(starting, Starting::launch(|_, _| {}).unwrap()));
+        assert!(saw.recv_timeout(Duration::from_secs(2)).is_ok(), "the worker was not told to stop");
     }
 }

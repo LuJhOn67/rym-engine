@@ -9,6 +9,11 @@ mod imp {
     use std::ffi::c_void;
     use std::sync::OnceLock;
 
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::{ITaskbarList3, THB_FLAGS, THB_ICON, THB_TOOLTIP, THBF_ENABLED, THUMBBUTTON, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TaskbarList};
+    use windows::Win32::UI::WindowsAndMessaging::HICON;
+
     type Hwnd = *mut c_void;
     type Hicon = *mut c_void;
     type Hresult = i32;
@@ -17,15 +22,6 @@ mod imp {
     const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
     const DWMSBT_NONE: u32 = 1;
     const DWMSBT_TRANSIENTWINDOW: u32 = 3; // Windows 11 Acrylic
-
-    const TBPF_NOPROGRESS: u32 = 0x0;
-    const TBPF_NORMAL: u32 = 0x2;
-    const TBPF_PAUSED: u32 = 0x8;
-
-    const THB_ICON: u32 = 0x2;
-    const THB_TOOLTIP: u32 = 0x4;
-    const THB_FLAGS: u32 = 0x8;
-    const THBF_ENABLED: u32 = 0x0;
 
     const WM_ERASEBKGND: u32 = 0x0014;
     const WM_COMMAND: u32 = 0x0111;
@@ -60,63 +56,6 @@ mod imp {
         transition_on_max: i32,
     }
 
-    #[repr(C)]
-    struct Guid {
-        d1: u32,
-        d2: u16,
-        d3: u16,
-        d4: [u8; 8],
-    }
-
-    const CLSID_TASKBAR_LIST: Guid = Guid {
-        d1: 0x56fdf344,
-        d2: 0xfd6d,
-        d3: 0x11d0,
-        d4: [0x95, 0x8a, 0x00, 0x60, 0x97, 0xc9, 0xa0, 0x90],
-    };
-    const IID_ITASKBAR_LIST3: Guid = Guid {
-        d1: 0xea1afb91,
-        d2: 0x9e28,
-        d3: 0x4b86,
-        d4: [0x90, 0xe9, 0x9e, 0x9f, 0x8a, 0x5e, 0xef, 0xaf],
-    };
-
-    #[repr(C)]
-    struct ThumbButton {
-        mask: u32,
-        id: u32,
-        bitmap: u32,
-        icon: Hicon,
-        tip: [u16; 260],
-        flags: u32,
-    }
-
-    #[repr(C)]
-    struct ITaskbarList3Vtbl {
-        query_interface: usize,
-        add_ref: usize,
-        release: unsafe extern "system" fn(*mut ITaskbarList3) -> u32,
-        hr_init: unsafe extern "system" fn(*mut ITaskbarList3) -> Hresult,
-        add_tab: usize,
-        delete_tab: usize,
-        activate_tab: usize,
-        set_active_alt: usize,
-        mark_fullscreen: usize,
-        set_progress_value: unsafe extern "system" fn(*mut ITaskbarList3, Hwnd, u64, u64) -> Hresult,
-        set_progress_state: unsafe extern "system" fn(*mut ITaskbarList3, Hwnd, u32) -> Hresult,
-        register_tab: usize,
-        unregister_tab: usize,
-        set_tab_order: usize,
-        set_tab_active: usize,
-        thumb_bar_add_buttons: unsafe extern "system" fn(*mut ITaskbarList3, Hwnd, u32, *const ThumbButton) -> Hresult,
-        thumb_bar_update_buttons: unsafe extern "system" fn(*mut ITaskbarList3, Hwnd, u32, *const ThumbButton) -> Hresult,
-    }
-
-    #[repr(C)]
-    struct ITaskbarList3 {
-        vtbl: *const ITaskbarList3Vtbl,
-    }
-
     #[link(name = "dwmapi")]
     unsafe extern "system" {
         fn DwmSetWindowAttribute(hwnd: Hwnd, attr: u32, val: *const c_void, size: u32) -> Hresult;
@@ -127,7 +66,6 @@ mod imp {
     #[link(name = "ole32")]
     unsafe extern "system" {
         fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> Hresult;
-        fn CoCreateInstance(clsid: *const Guid, outer: *mut c_void, ctx: u32, iid: *const Guid, out: *mut *mut c_void) -> Hresult;
     }
 
     #[link(name = "user32")]
@@ -180,22 +118,37 @@ mod imp {
                 }
             }
         }
-        if msg == WM_COMMAND {
-            let hi = ((wparam >> 16) & 0xffff) as u16;
-            let lo = (wparam & 0xffff) as u32;
-            if hi == THBN_CLICKED
-                && let Some(cb) = CALLBACK.get()
-            {
-                match lo {
-                    BTN_PREV => cb(0),
-                    BTN_PLAY => cb(1),
-                    BTN_NEXT => cb(2),
-                    _ => {}
-                }
-                return 0;
-            }
+        if msg == WM_COMMAND
+            && let Some(button) = clicked(wparam)
+            && let Some(cb) = CALLBACK.get()
+        {
+            cb(button);
+            return 0;
         }
         unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+    }
+
+    /// Which of our taskbar buttons a `WM_COMMAND` is: previous 0, play/pause 1, next 2.
+    pub(super) fn clicked(wparam: usize) -> Option<u8> {
+        if ((wparam >> 16) & 0xffff) as u16 != THBN_CLICKED {
+            return None;
+        }
+        match (wparam & 0xffff) as u32 {
+            BTN_PREV => Some(0),
+            BTN_PLAY => Some(1),
+            BTN_NEXT => Some(2),
+            _ => None,
+        }
+    }
+
+    /// The shell's taskbar list, ready to use. Dropping it releases it.
+    pub(super) unsafe fn taskbar_list() -> Option<ITaskbarList3> {
+        unsafe {
+            let _ = CoInitializeEx(std::ptr::null_mut(), 0x2); // COINIT_APARTMENTTHREADED
+            let list: ITaskbarList3 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok()?;
+            list.HrInit().ok()?;
+            Some(list)
+        }
     }
 
     /// Creates a crisp 16x16 white HICON from a 16-row bitmask (bit 15 = left, bit 0 = right).
@@ -230,24 +183,17 @@ mod imp {
         0x3FFC, 0x3FFC, 0x3FCC, 0x3F0C, 0x3C0C, 0x300C, 0x0000, 0x0000,
     ];
 
-    fn make_button(id: u32, icon: Hicon, tip_str: &str) -> ThumbButton {
+    fn make_button(id: u32, icon: Hicon, tip_str: &str) -> THUMBBUTTON {
         let mut tip = [0u16; 260];
         for (dst, ch) in tip.iter_mut().zip(tip_str.encode_utf16()) {
             *dst = ch;
         }
-        ThumbButton {
-            mask: THB_ICON | THB_TOOLTIP | THB_FLAGS,
-            id,
-            bitmap: 0,
-            icon,
-            tip,
-            flags: THBF_ENABLED,
-        }
+        THUMBBUTTON { dwMask: THB_ICON | THB_TOOLTIP | THB_FLAGS, iId: id, iBitmap: 0, hIcon: HICON(icon), szTip: tip, dwFlags: THBF_ENABLED }
     }
 
     pub struct Taskbar {
         hwnd: Hwnd,
-        list: *mut ITaskbarList3,
+        list: ITaskbarList3,
         icons: [Hicon; 4], // prev, play, pause, next
         added: bool,
         last_playing: Option<bool>,
@@ -267,17 +213,7 @@ mod imp {
                 let dark: u32 = 1;
                 let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const u32 as *const c_void, 4);
 
-                let _ = CoInitializeEx(std::ptr::null_mut(), 0x2); // COINIT_APARTMENTTHREADED
-                let mut ptr: *mut c_void = std::ptr::null_mut();
-                let hr = CoCreateInstance(&CLSID_TASKBAR_LIST, std::ptr::null_mut(), 0x1, &IID_ITASKBAR_LIST3, &mut ptr);
-                if hr < 0 || ptr.is_null() {
-                    return None;
-                }
-                let list = ptr as *mut ITaskbarList3;
-                if ((*(*list).vtbl).hr_init)(list) < 0 {
-                    ((*(*list).vtbl).release)(list);
-                    return None;
-                }
+                let list = taskbar_list()?;
                 SetWindowSubclass(hwnd, subclass_proc, 1, 0);
                 let icons = [make_icon(ICON_PREV), make_icon(ICON_PLAY), make_icon(ICON_PAUSE), make_icon(ICON_NEXT)];
                 let btns = [
@@ -285,7 +221,7 @@ mod imp {
                     make_button(BTN_PLAY, icons[1], "تشغيل"),
                     make_button(BTN_NEXT, icons[3], "التالي"),
                 ];
-                let added = ((*(*list).vtbl).thumb_bar_add_buttons)(list, hwnd, 3, btns.as_ptr()) >= 0;
+                let added = list.ThumbBarAddButtons(HWND(hwnd), &btns).is_ok();
                 Some(Taskbar { hwnd, list, icons, added, last_playing: None, glass: std::cell::Cell::new(false), acrylic: std::cell::Cell::new(true) })
             }
         }
@@ -331,7 +267,7 @@ mod imp {
                 if self.added && self.last_playing != Some(playing) {
                     self.last_playing = Some(playing);
                     let btn = make_button(BTN_PLAY, if playing { self.icons[2] } else { self.icons[1] }, if playing { "إيقاف مؤقت" } else { "تشغيل" });
-                    let _ = ((*(*self.list).vtbl).thumb_bar_update_buttons)(self.list, self.hwnd, 1, &btn);
+                    let _ = self.list.ThumbBarUpdateButtons(HWND(self.hwnd), &[btn]);
                 }
                 let state = if playing {
                     TBPF_NORMAL
@@ -340,10 +276,10 @@ mod imp {
                 } else {
                     TBPF_NOPROGRESS
                 };
-                let _ = ((*(*self.list).vtbl).set_progress_state)(self.list, self.hwnd, state);
+                let _ = self.list.SetProgressState(HWND(self.hwnd), state);
                 if state != TBPF_NOPROGRESS {
                     let v = (frac.clamp(0.0, 1.0) * 1000.0) as u64;
-                    let _ = ((*(*self.list).vtbl).set_progress_value)(self.list, self.hwnd, v, 1000);
+                    let _ = self.list.SetProgressValue(HWND(self.hwnd), v, 1000);
                 }
             }
         }
@@ -357,7 +293,6 @@ mod imp {
                         DestroyIcon(icon);
                     }
                 }
-                ((*(*self.list).vtbl).release)(self.list);
             }
         }
     }
@@ -480,6 +415,25 @@ pub use imp::{Taskbar, copy_rgba_to_clipboard, copy_text_to_clipboard, paste_tex
 #[cfg(test)]
 mod tests {
     use super::rgba_to_dib;
+
+    #[cfg(windows)]
+    #[test]
+    fn taskbar_clicks_are_read_from_wm_command() {
+        use super::imp::clicked;
+        // THBN_CLICKED (0x1800) above the button's id: previous 101, play 102, next 103.
+        assert_eq!(clicked(0x1800_0065), Some(0));
+        assert_eq!(clicked(0x1800_0066), Some(1));
+        assert_eq!(clicked(0x1800_0067), Some(2));
+        assert_eq!(clicked(0x1800_0068), None, "not one of ours");
+        assert_eq!(clicked(0x0000_0065), None, "a menu command with the same id");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_gives_the_taskbar_list() {
+        use super::imp::taskbar_list;
+        unsafe { assert!(taskbar_list().is_some()) }
+    }
 
     #[test]
     fn rgba_to_dib_flips_rows_and_swaps_rb() {

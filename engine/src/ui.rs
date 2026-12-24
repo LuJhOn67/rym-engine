@@ -534,6 +534,15 @@ impl Ui {
     /// true when Enter was pressed in it. A click on it takes the keyboard; a click elsewhere
     /// gives it back.
     pub fn field(&mut self, fonts: &mut FontSystem, id: u64, r: [f32; 4], text: &mut String, hint: &str) -> bool {
+        self.field_of(fonts, id, r, text, hint, false)
+    }
+
+    /// A [`Ui::field`] for a key or a password: dots on screen, and no copy or cut.
+    pub fn secret_field(&mut self, fonts: &mut FontSystem, id: u64, r: [f32; 4], text: &mut String, hint: &str) -> bool {
+        self.field_of(fonts, id, r, text, hint, true)
+    }
+
+    fn field_of(&mut self, fonts: &mut FontSystem, id: u64, r: [f32; 4], text: &mut String, hint: &str, secret: bool) -> bool {
         self.claim(r);
         let hover = self.hovered(r);
         if self.pressed {
@@ -566,6 +575,7 @@ impl Ui {
                 cut: self.cut,
                 paste: self.paste,
                 shift: self.shift_key,
+                secret,
             };
             let pasted = if input.paste { paste_text() } else { None };
             if let Some(copied) = apply_field_edit(text, &mut self.caret, &mut self.anchor, &mut input, pasted.as_deref()) {
@@ -576,26 +586,25 @@ impl Ui {
         let k = self.k;
         self.rect(r, 10.0 * k, [0.0, 0.0, 0.0, if focused { 0.45 } else { 0.30 }]);
         self.border(r, 10.0 * k, 1.0 * k, [1.0, 1.0, 1.0, if focused { 0.5 } else { 0.18 }]);
-        let (shown, color) = if text.is_empty() { (hint, [1.0, 1.0, 1.0, 0.45]) } else { (text.as_str(), [1.0; 4]) };
-        let shown = shown.to_string();
-        let [_, h] = self.measure(fonts, &shown, 15.0);
+        let (line, color) = if text.is_empty() { (hint.to_string(), [1.0, 1.0, 1.0, 0.45]) } else { (shown(text, secret).into_owned(), [1.0; 4]) };
+        let [_, h] = self.measure(fonts, &line, 15.0);
         let pad = 12.0 * k;
         let max_w = (r[2] - 2.0 * pad).max(1.0);
         let y = r[1] + (r[3] - h) / 2.0;
         if focused && !text.is_empty() {
             let (s0, s1) = sel_range(self.caret, self.anchor, text);
             if s0 < s1 {
-                let x0 = self.measure(fonts, &text[..s0], 15.0)[0].min(max_w);
-                let x1 = self.measure(fonts, &text[..s1], 15.0)[0].min(max_w);
+                let x0 = self.measure(fonts, &shown(&text[..s0], secret), 15.0)[0].min(max_w);
+                let x1 = self.measure(fonts, &shown(&text[..s1], secret), 15.0)[0].min(max_w);
                 if x1 > x0 {
                     self.rect([r[0] + pad + x0, y, x1 - x0, h], 3.0 * k, [0.35, 0.62, 1.0, 0.45]);
                 }
             }
         }
-        self.text(fonts, &shown, r[0] + pad, y, 15.0, color, max_w);
+        self.text(fonts, &line, r[0] + pad, y, 15.0, color, max_w);
         if focused {
             let cx = clamp_char(text, self.caret);
-            let w = if text.is_empty() { 0.0 } else { self.measure(fonts, &text[..cx], 15.0)[0] };
+            let w = if text.is_empty() { 0.0 } else { self.measure(fonts, &shown(&text[..cx], secret), 15.0)[0] };
             let x = (r[0] + pad + w).min(r[0] + r[2] - pad);
             self.rect([x, y, 1.5 * k, h], 0.0, [1.0; 4]);
         }
@@ -721,6 +730,13 @@ struct FieldInput<'a> {
     cut: bool,
     paste: bool,
     shift: bool,
+    /// A secret (an API key): nothing of it may leave through copy or cut.
+    secret: bool,
+}
+
+/// `s` as a field draws it: a secret one as a dot for each character.
+fn shown(s: &str, secret: bool) -> std::borrow::Cow<'_, str> {
+    if secret { "•".repeat(s.chars().count()).into() } else { s.into() }
 }
 
 fn clamp_char(s: &str, idx: usize) -> usize {
@@ -752,6 +768,9 @@ fn apply_field_edit(text: &mut String, caret: &mut usize, anchor: &mut usize, in
     *caret = clamp_char(text, *caret);
     *anchor = clamp_char(text, *anchor);
     let mut copied = None;
+    if input.secret {
+        (input.copy, input.cut) = (false, false);
+    }
 
     if input.select_all {
         *anchor = 0;
@@ -1033,6 +1052,33 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_field_gives_nothing_to_the_clipboard_and_shows_dots() {
+        let mut text = "sk-مفتاح".to_string();
+        let (mut caret, mut anchor) = (text.len(), 0);
+        for (copy, cut) in [(true, false), (false, true)] {
+            let mut inp = super::FieldInput {
+                typed: "",
+                backspace: false,
+                delete: false,
+                left: false,
+                right: false,
+                home: false,
+                end: false,
+                select_all: false,
+                copy,
+                cut,
+                paste: false,
+                shift: false,
+                secret: true,
+            };
+            assert_eq!(super::apply_field_edit(&mut text, &mut caret, &mut anchor, &mut inp, None), None);
+            assert_eq!(text, "sk-مفتاح");
+        }
+        assert_eq!(super::shown("a€ب", true), "•••");
+        assert_eq!(super::shown("a€ب", false), "a€ب");
+    }
+
+    #[test]
     fn field_selection_and_clipboard_edit() {
         let mut text = "مرحبا world".to_string();
         let (mut caret, mut anchor) = (text.len(), text.len());
@@ -1049,6 +1095,7 @@ mod tests {
             cut: false,
             paste: false,
             shift: false,
+            secret: false,
         };
         // Select all & copy.
         let mut inp = super::FieldInput { select_all: true, copy: true, ..empty() };
