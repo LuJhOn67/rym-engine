@@ -413,7 +413,7 @@ impl Ui {
             // A right-to-left line starts on the right, so a too-long one keeps its right end.
             let off = if run.rtl { (max_w - run.line_w).min(0.0) } else { 0.0 };
             for g in run.glyphs {
-                if g.x + off < 0.0 || g.x + off + g.w > max_w {
+                if !fits(g.x + off, g.w, max_w) {
                     continue;
                 }
                 let p = g.physical((ox + off, oy), 1.0);
@@ -1024,8 +1024,39 @@ fn adapt_light_color(c: [f32; 4], kind: f32) -> [f32; 4] {
     }
 }
 
+/// The letter at `x`, `w` wide, is inside a line of `max_w`. Half a pixel is allowed: places are
+/// sums, and the last letter of a right-to-left line may add up to a hair under 0.
+fn fits(x: f32, w: f32, max_w: f32) -> bool {
+    x >= -0.5 && x + w <= max_w + 0.5
+}
+
 #[cfg(test)]
 mod tests {
+    /// Arabic ends at 0, which adds up to a hair under it at some sizes: that letter still shows.
+    #[test]
+    fn arabic_keeps_its_last_letter() {
+        use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping};
+        let mut fonts = FontSystem::new();
+        let mut lost = Vec::new();
+        for text in ["نسم علينا الهوى", "زيديني عشقاً", "أم كلثوم", "كاظم الساهر", "ألف ليلة وليلة"] {
+            for size in 20..=120 {
+                let px = size as f32 * 0.5;
+                let mut buf = Buffer::new(&mut fonts, Metrics::new(px, px * 1.3));
+                buf.set_size(None, None);
+                buf.set_text(text, &Attrs::new().family(Family::Name("Segoe UI")), Shaping::Advanced, None);
+                buf.shape_until_scroll(&mut fonts, false);
+                for run in buf.layout_runs() {
+                    let gone = run.glyphs.iter().filter(|g| !super::fits(g.x, g.w, run.line_w)).count();
+                    if gone > 0 {
+                        lost.push(format!("{text} at {px}: {gone}"));
+                    }
+                }
+            }
+        }
+        assert!(lost.is_empty(), "{} cut, like {:?}", lost.len(), &lost[..lost.len().min(3)]);
+        assert!(!super::fits(-3.0, 8.0, 100.0) && !super::fits(95.0, 8.0, 100.0), "a letter really outside is left out");
+    }
+
     #[test]
     fn a_theme_recolours_white_drawing_and_leaves_pictures_and_colours() {
         let p = super::Colors { text: [0.3, 0.29, 0.26], dim: [0.42, 0.4, 0.36], raised: [0.8, 0.78, 0.69] };
