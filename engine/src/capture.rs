@@ -364,11 +364,17 @@ impl Worker {
                         self.ctx.CopyResource(&self.ring[next], &frame);
                         // What a window above ours covers is not behind the glass: keep the picture
                         // from before it came (the first picture has none to keep).
+                        // One window over all the glass reads: the picture it sees can't have changed.
+                        let mut hidden = false;
                         if total.load(Ordering::Relaxed) > 0 {
                             let last = &self.ring[published.load(Ordering::Relaxed)];
                             let [x, y] = self.origin;
                             let monitor = RECT { left: x, top: y, right: x + self.size[0] as i32, bottom: y + self.size[1] as i32 };
-                            for b in above(id.load(Ordering::Relaxed), monitor) {
+                            let [wx, wy, ww, wh] = [0, 1, 2, 3].map(|i| window[i].load(Ordering::Relaxed));
+                            let player = RECT { left: wx, top: wy, right: wx + ww, bottom: wy + wh };
+                            let reads = covered(player, monitor, MARGIN).filter(|_| ww > 0 && wh > 0);
+                            for b in above(id.load(Ordering::Relaxed), monitor, player) {
+                                hidden |= reads.as_ref().is_some_and(|r| holds(&b, r));
                                 self.ctx.CopySubresourceRegion(&self.ring[next], 0, b.left, b.top, 0, last, 0, Some(&b));
                             }
                         }
@@ -392,7 +398,7 @@ impl Worker {
                         }
                         published.store(next, Ordering::Release);
                         total.fetch_add(1, Ordering::Relaxed);
-                        if self.touches_window(&mut rects, window) {
+                        if !hidden && self.touches_window(&mut rects, window) {
                             wake();
                         }
                     }
@@ -540,10 +546,10 @@ pub fn hide_from_capture(hwnd: isize, hide: bool) -> Result<(), String> {
 /// Shadows, and a fast drag, reach a little past a window's own box.
 const SHADOW: i32 = 32;
 
-/// The part of the captured monitor that a window above ours covers, shadow included.
-fn covered(window: RECT, monitor: RECT) -> Option<D3D11_BOX> {
-    let (left, top) = ((window.left - SHADOW).max(monitor.left), (window.top - SHADOW).max(monitor.top));
-    let (right, bottom) = ((window.right + SHADOW).min(monitor.right), (window.bottom + SHADOW).min(monitor.bottom));
+/// `window` grown by `by` pixels, as a box of the captured monitor (None: not on it).
+fn covered(window: RECT, monitor: RECT, by: i32) -> Option<D3D11_BOX> {
+    let (left, top) = ((window.left - by).max(monitor.left), (window.top - by).max(monitor.top));
+    let (right, bottom) = ((window.right + by).min(monitor.right), (window.bottom + by).min(monitor.bottom));
     (left < right && top < bottom).then(|| D3D11_BOX {
         left: (left - monitor.left) as u32,
         top: (top - monitor.top) as u32,
@@ -554,18 +560,30 @@ fn covered(window: RECT, monitor: RECT) -> Option<D3D11_BOX> {
     })
 }
 
-/// A click-through window over the whole screen (a game or recorder overlay) shows what is behind
+fn holds(outer: &D3D11_BOX, inner: &D3D11_BOX) -> bool {
+    outer.left <= inner.left && outer.top <= inner.top && outer.right >= inner.right && outer.bottom >= inner.bottom
+}
+
+/// A click-through window over the whole player (a game or recorder overlay) shows what is behind
 /// it: masking it would freeze the whole picture.
-fn is_overlay(exstyle: u32, window: &RECT, monitor: &RECT) -> bool {
+fn is_overlay(exstyle: u32, window: &RECT, player: &RECT) -> bool {
     exstyle & (WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0) != 0
-        && window.left <= monitor.left
-        && window.top <= monitor.top
-        && window.right >= monitor.right
-        && window.bottom >= monitor.bottom
+        && window.left <= player.left
+        && window.top <= player.top
+        && window.right >= player.right
+        && window.bottom >= player.bottom
+}
+
+/// Where a window is seen, without its invisible resize border.
+unsafe fn bounds(h: HWND) -> Option<RECT> {
+    let mut r = RECT::default();
+    let size = size_of::<RECT>() as u32;
+    let seen = DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut RECT as *mut c_void, size).is_ok() || GetWindowRect(h, &mut r).is_ok();
+    seen.then_some(r)
 }
 
 /// The boxes of the windows above `hwnd`: what they cover is in front of the glass, not behind it.
-unsafe fn above(hwnd: isize, monitor: RECT) -> Vec<D3D11_BOX> {
+unsafe fn above(hwnd: isize, monitor: RECT, player: RECT) -> Vec<D3D11_BOX> {
     let mut out = Vec::new();
     let mut h = HWND(hwnd as *mut c_void);
     // Bounded: the order can change while it is walked.
@@ -577,13 +595,9 @@ unsafe fn above(hwnd: isize, monitor: RECT) -> Vec<D3D11_BOX> {
         }
         let mut cloaked = 0u32;
         let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4);
-        let mut r = RECT::default();
-        let size = size_of::<RECT>() as u32;
-        if cloaked != 0 || (DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut RECT as *mut c_void, size).is_err() && GetWindowRect(h, &mut r).is_err()) {
-            continue;
-        }
-        if !is_overlay(GetWindowLongPtrW(h, GWL_EXSTYLE) as u32, &r, &monitor) {
-            out.extend(covered(r, monitor));
+        let Some(r) = bounds(h).filter(|_| cloaked == 0) else { continue };
+        if !is_overlay(GetWindowLongPtrW(h, GWL_EXSTYLE) as u32, &r, &player) {
+            out.extend(covered(r, monitor, SHADOW));
         }
     }
     out
@@ -596,20 +610,56 @@ mod tests {
     #[test]
     fn a_window_above_is_masked_inside_the_monitor_shadow_included() {
         let monitor = RECT { left: 2560, top: 0, right: 5120, bottom: 1440 };
-        let at = |left, top, right, bottom| covered(RECT { left, top, right, bottom }, monitor).map(|b| [b.left, b.top, b.right, b.bottom]);
+        let at = |left, top, right, bottom| covered(RECT { left, top, right, bottom }, monitor, SHADOW).map(|b| [b.left, b.top, b.right, b.bottom]);
         assert_eq!(at(2660, 100, 2760, 200), Some([68, 68, 232, 232]));
         assert_eq!(at(2500, 1400, 2600, 1500), Some([0, 1368, 72, 1440]));
         assert_eq!(at(100, 100, 900, 900), None, "on the other monitor");
     }
 
     #[test]
-    fn a_click_through_overlay_over_the_whole_screen_does_not_freeze_the_picture() {
-        let monitor = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
-        let small = RECT { left: 10, top: 10, right: 300, bottom: 200 };
+    fn only_a_click_through_window_over_the_whole_player_is_passed_over() {
+        let player = RECT { left: 500, top: 300, right: 1500, bottom: 900 };
+        let work_area = RECT { left: 0, top: 0, right: 2560, bottom: 1392 };
+        let small = RECT { left: 10, top: 10, right: 600, bottom: 400 };
         let click_through = WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0;
-        assert!(is_overlay(click_through, &monitor, &monitor));
-        assert!(!is_overlay(click_through, &small, &monitor), "a small one is a picture like any other");
-        assert!(!is_overlay(0, &monitor, &monitor), "a maximized window");
+        assert!(is_overlay(click_through, &work_area, &player));
+        assert!(!is_overlay(click_through, &small, &player), "over a corner of it: a picture like any other");
+        assert!(!is_overlay(0, &work_area, &player), "a maximized window");
+    }
+
+    /// Real windows, off every screen: the walk finds the ones above, only those, and passes over a
+    /// click-through one that lies over the whole player even when it is smaller than the screen.
+    #[test]
+    fn the_walk_finds_the_windows_above_and_passes_over_a_click_through_one_on_the_player() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WINDOW_EX_STYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE};
+        use windows::core::w;
+        unsafe {
+            let make = |ex: WINDOW_EX_STYLE, x, wide| CreateWindowExW(ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), None, WS_POPUP | WS_VISIBLE, x, -20_000, wide, 200, None, None, None, None).unwrap();
+            let player = make(WINDOW_EX_STYLE(0), -20_000, 200);
+            let window = make(WINDOW_EX_STYLE(0), -19_000, 200);
+            let overlay = make(WS_EX_TRANSPARENT | WS_EX_LAYERED, -20_100, 400);
+            // Top to bottom: the overlay, the window, the player.
+            for (h, under) in [(window, overlay), (player, window)] {
+                SetWindowPos(h, Some(under), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).unwrap();
+            }
+            let monitor = RECT { left: -100_000, top: -100_000, right: -5_000, bottom: -5_000 };
+            let count = |h: HWND| above(h.0 as isize, monitor, bounds(h).unwrap()).len();
+            let found = [count(player), count(window), count(overlay)];
+            for h in [player, window, overlay] {
+                let _ = DestroyWindow(h);
+            }
+            // The player: the window only. The window: the overlay, which is nowhere over it.
+            assert_eq!(found, [1, 1, 0]);
+        }
+    }
+
+    #[test]
+    fn a_player_wholly_under_one_window_needs_no_redraw() {
+        let monitor = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let player = RECT { left: 500, top: 300, right: 1500, bottom: 900 };
+        let reads = covered(player, monitor, MARGIN).unwrap();
+        assert!(holds(&covered(RECT { left: 0, top: 0, right: 2560, bottom: 1392 }, monitor, SHADOW).unwrap(), &reads), "maximized over it");
+        assert!(!holds(&covered(player, monitor, SHADOW).unwrap(), &reads), "its own size: the glass still reads around it");
     }
 
     #[test]
