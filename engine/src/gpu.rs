@@ -8,6 +8,9 @@ pub struct Opened {
     pub config: wgpu::SurfaceConfiguration,
     /// The card (or software adapter) that was picked.
     pub adapter: wgpu::AdapterInfo,
+    /// For more windows on the same device.
+    pub instance: wgpu::Instance,
+    pub handle: wgpu::Adapter,
 }
 
 /// `window` is anything wgpu can draw into, such as an `Arc<winit::window::Window>`.
@@ -33,7 +36,7 @@ where
         wgpu::Instance::new(desc.with_env())
     };
     let preferred = if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::all() };
-    let instance = make_instance(preferred);
+    let mut instance = make_instance(preferred);
     let mut surface = instance.create_surface(window.clone()).unwrap();
     let pick = |inst: &wgpu::Instance, surf: &wgpu::Surface<'static>, fallback: bool| {
         pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
@@ -53,9 +56,11 @@ where
         None => {
             let fallback_inst = make_instance(wgpu::Backends::all());
             surface = fallback_inst.create_surface(window.clone()).unwrap();
-            pick(&fallback_inst, &surface, false)
+            let found = pick(&fallback_inst, &surface, false)
                 .or_else(|| pick(&fallback_inst, &surface, true))
-                .expect("no graphics or software adapter")
+                .expect("no graphics or software adapter");
+            instance = fallback_inst;
+            found
         }
     };
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("no graphics device");
@@ -71,6 +76,6 @@ where
     if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) && std::env::var_os("RYM_ENGINE_FIFO").is_none() {
         config.present_mode = wgpu::PresentMode::Mailbox;
     }
-    let adapter = adapter.get_info();
-    Opened { surface, device, queue, config, adapter }
+    let info = adapter.get_info();
+    Opened { surface, device, queue, config, adapter: info, instance, handle: adapter }
 }
