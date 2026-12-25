@@ -263,8 +263,9 @@ mod imp {
 
         /// Acrylic frosts and darkens what is behind the window; off, the window is clear glass.
         pub fn set_acrylic(&self, on: bool) {
-            self.acrylic.set(on);
-            self.apply_backdrop();
+            if self.acrylic.replace(on) != on {
+                self.apply_backdrop();
+            }
         }
 
         fn apply_backdrop(&self) {
