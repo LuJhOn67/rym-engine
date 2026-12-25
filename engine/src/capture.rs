@@ -24,15 +24,17 @@
 
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HANDLE, HMODULE, LUID, RECT};
+use windows::Win32::Foundation::{HANDLE, HMODULE, HWND, LUID, RECT};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDPREV, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, WS_EX_LAYERED, WS_EX_TRANSPARENT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
     D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice,
     ID3D11Device, ID3D11DeviceContext, ID3D11Query, ID3D11Texture2D,
 };
@@ -81,6 +83,8 @@ pub struct Capture {
     total: Arc<AtomicUsize>,
     /// Where the window is, in this monitor's pixels: x, y, width, height.
     window: Arc<[AtomicI32; 4]>,
+    /// The window itself: what is above it is left out of the picture.
+    id: Arc<AtomicIsize>,
     /// Set when the captured monitor handle stays invalid (unplugged / resolution changed).
     restart: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
@@ -115,8 +119,8 @@ impl Starting {
         let theirs = shared.clone();
         let (tx, rx) = channel();
         let join = std::thread::Builder::new().name("rym-capture".into()).spawn(move || work(tx, theirs)).map_err(|e| e.to_string())?;
-        let Shared { stop, published, total, window, restart } = shared;
-        let cap = Capture { stop, published, total, window, restart, join: Some(join), handles: [0; RING], size: [0; 2], origin: [0; 2] };
+        let Shared { stop, published, total, window, id, restart } = shared;
+        let cap = Capture { stop, published, total, window, id, restart, join: Some(join), handles: [0; RING], size: [0; 2], origin: [0; 2] };
         Ok(Starting { rx, cap: Some(cap), deadline: Instant::now() + Duration::from_secs(5) })
     }
 
@@ -159,6 +163,7 @@ struct Shared {
     published: Arc<AtomicUsize>,
     total: Arc<AtomicUsize>,
     window: Arc<[AtomicI32; 4]>,
+    id: Arc<AtomicIsize>,
     restart: Arc<AtomicBool>,
 }
 
@@ -172,7 +177,7 @@ impl Capture {
                 Ok(mut worker) => {
                     let _ = tx.send(Ok(Started { handles: worker.handles, size: worker.size, origin: worker.origin }));
                     wake();
-                    worker.run(&s.stop, &s.published, &s.total, &s.window, &s.restart, &wake);
+                    worker.run(&s, &wake);
                 }
                 Err(e) => {
                     let _ = tx.send(Err(e));
@@ -182,8 +187,9 @@ impl Capture {
         })
     }
 
-    /// The window's box in desktop pixels (the capture turns it into the monitor's own).
-    pub fn set_window(&self, x: i32, y: i32, w: i32, h: i32) {
+    /// The window and its box in desktop pixels (the capture turns it into the monitor's own).
+    pub fn set_window(&self, hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
+        self.id.store(hwnd, Ordering::Relaxed);
         let o = self.origin;
         for (slot, v) in self.window.iter().zip([x - o[0], y - o[1], w, h]) {
             slot.store(v, Ordering::Relaxed);
@@ -339,7 +345,8 @@ impl Worker {
         output.DuplicateOutput(device).map_err(|e| format!("DuplicateOutput: {e} (is another program already duplicating this screen?)"))
     }
 
-    unsafe fn run(&mut self, stop: &AtomicBool, published: &AtomicUsize, total: &AtomicUsize, window: &[AtomicI32; 4], restart: &AtomicBool, wake: &(dyn Fn() + Send)) {
+    unsafe fn run(&mut self, shared: &Shared, wake: &(dyn Fn() + Send)) {
+        let Shared { stop, published, total, window, id, restart } = shared;
         let mut rects = vec![RECT::default(); 64];
         let mut lost = 0u32;
         // Never gives up on its own: after a long full-screen game the screen comes back, and so does the glass.
@@ -355,6 +362,16 @@ impl Worker {
                     {
                         let next = (published.load(Ordering::Relaxed) + 1) % RING;
                         self.ctx.CopyResource(&self.ring[next], &frame);
+                        // What a window above ours covers is not behind the glass: keep the picture
+                        // from before it came (the first picture has none to keep).
+                        if total.load(Ordering::Relaxed) > 0 {
+                            let last = &self.ring[published.load(Ordering::Relaxed)];
+                            let [x, y] = self.origin;
+                            let monitor = RECT { left: x, top: y, right: x + self.size[0] as i32, bottom: y + self.size[1] as i32 };
+                            for b in above(id.load(Ordering::Relaxed), monitor) {
+                                self.ctx.CopySubresourceRegion(&self.ring[next], 0, b.left, b.top, 0, last, 0, Some(&b));
+                            }
+                        }
                         // Published only when the GPU has really finished the copy.
                         self.ctx.End(&self.query);
                         self.ctx.Flush();
@@ -467,7 +484,7 @@ pub fn selftest() {
     };
     println!("imported {} textures into wgpu", textures.len());
     // Ask the capture to wake for changes anywhere (a zero window means "everything").
-    cap.set_window(cap.origin[0], cap.origin[1], 0, 0);
+    cap.set_window(0, cap.origin[0], cap.origin[1], 0, 0);
     std::thread::sleep(Duration::from_secs(3));
     let idx = cap.published();
     let (w, h) = (cap.size[0], cap.size[1]);
@@ -520,9 +537,80 @@ pub fn hide_from_capture(hwnd: isize, hide: bool) -> Result<(), String> {
     }
 }
 
+/// Shadows, and a fast drag, reach a little past a window's own box.
+const SHADOW: i32 = 32;
+
+/// The part of the captured monitor that a window above ours covers, shadow included.
+fn covered(window: RECT, monitor: RECT) -> Option<D3D11_BOX> {
+    let (left, top) = ((window.left - SHADOW).max(monitor.left), (window.top - SHADOW).max(monitor.top));
+    let (right, bottom) = ((window.right + SHADOW).min(monitor.right), (window.bottom + SHADOW).min(monitor.bottom));
+    (left < right && top < bottom).then(|| D3D11_BOX {
+        left: (left - monitor.left) as u32,
+        top: (top - monitor.top) as u32,
+        front: 0,
+        right: (right - monitor.left) as u32,
+        bottom: (bottom - monitor.top) as u32,
+        back: 1,
+    })
+}
+
+/// A click-through window over the whole screen (a game or recorder overlay) shows what is behind
+/// it: masking it would freeze the whole picture.
+fn is_overlay(exstyle: u32, window: &RECT, monitor: &RECT) -> bool {
+    exstyle & (WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0) != 0
+        && window.left <= monitor.left
+        && window.top <= monitor.top
+        && window.right >= monitor.right
+        && window.bottom >= monitor.bottom
+}
+
+/// The boxes of the windows above `hwnd`: what they cover is in front of the glass, not behind it.
+unsafe fn above(hwnd: isize, monitor: RECT) -> Vec<D3D11_BOX> {
+    let mut out = Vec::new();
+    let mut h = HWND(hwnd as *mut c_void);
+    // Bounded: the order can change while it is walked.
+    for _ in 0..500 {
+        let Ok(next) = GetWindow(h, GW_HWNDPREV) else { break };
+        h = next;
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            continue;
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4);
+        let mut r = RECT::default();
+        let size = size_of::<RECT>() as u32;
+        if cloaked != 0 || (DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut RECT as *mut c_void, size).is_err() && GetWindowRect(h, &mut r).is_err()) {
+            continue;
+        }
+        if !is_overlay(GetWindowLongPtrW(h, GWL_EXSTYLE) as u32, &r, &monitor) {
+            out.extend(covered(r, monitor));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_above_is_masked_inside_the_monitor_shadow_included() {
+        let monitor = RECT { left: 2560, top: 0, right: 5120, bottom: 1440 };
+        let at = |left, top, right, bottom| covered(RECT { left, top, right, bottom }, monitor).map(|b| [b.left, b.top, b.right, b.bottom]);
+        assert_eq!(at(2660, 100, 2760, 200), Some([68, 68, 232, 232]));
+        assert_eq!(at(2500, 1400, 2600, 1500), Some([0, 1368, 72, 1440]));
+        assert_eq!(at(100, 100, 900, 900), None, "on the other monitor");
+    }
+
+    #[test]
+    fn a_click_through_overlay_over_the_whole_screen_does_not_freeze_the_picture() {
+        let monitor = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let small = RECT { left: 10, top: 10, right: 300, bottom: 200 };
+        let click_through = WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0;
+        assert!(is_overlay(click_through, &monitor, &monitor));
+        assert!(!is_overlay(click_through, &small, &monitor), "a small one is a picture like any other");
+        assert!(!is_overlay(0, &monitor, &monitor), "a maximized window");
+    }
 
     #[test]
     fn a_start_nobody_waited_for_closes_its_handles() {
