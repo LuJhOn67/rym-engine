@@ -62,6 +62,8 @@ pub struct Ui {
     pub shield: bool,
     pub shift: [f32; 2],
     pub fade: f32,
+    /// The theme's corners: 1 as the layout draws them, 0 sharp. A record stays round.
+    pub round: f32,
     /// When true (Light Mode on pure white background), neutral white ink/surfaces flip to dark slate
     /// and dark frosted popups flip to light frosted white; covers and vivid accents stay untouched.
     pub light: bool,
@@ -209,7 +211,7 @@ impl Ui {
             shield: false,
             shift: [0.0; 2],
             fade: 1.0,
-            light: false, colors: None, accent: None,
+            light: false, colors: None, accent: None, round: 1.0,
             clip: None,
             obstacles: Vec::new(),
             glyphs: HashMap::new(),
@@ -260,7 +262,7 @@ impl Ui {
         self.rects.clear();
         self.obstacles.clear();
         (self.modal, self.shield, self.menu_card) = (false, false, None);
-        (self.layer, self.shift, self.fade, self.light, self.clip) = (OVER, [0.0; 2], 1.0, false, None);
+        (self.layer, self.shift, self.fade, self.light, self.clip, self.round) = (OVER, [0.0; 2], 1.0, false, None, 1.0);
     }
 
     /// Whether `p` is on a widget (as of the last frame drawn).
@@ -290,7 +292,7 @@ impl Ui {
     }
 
     pub fn rect(&mut self, r: [f32; 4], radius: f32, color: [f32; 4]) {
-        self.push(r, [0.0; 4], color, [radius, 0.0, 0.0, 0.0]);
+        self.push(r, [0.0; 4], color, [radius * self.round, 0.0, 0.0, 0.0]);
     }
 
     /// A [`Ui::rect`] in the accent colour (a bar's filled part), at opacity `a`. The accent is
@@ -308,6 +310,7 @@ impl Ui {
         // Crop the longer side so the picture fills `r` without stretching.
         let (fx, fy) = ((r[2] / r[3]) / (size[0] / size[1]), (r[3] / r[2]) / (size[1] / size[0]));
         let (w, h) = if fx < 1.0 { (fx, 1.0) } else { (1.0, fy) };
+        let radius = radius * self.round;
         self.push(r, [(1.0 - w) / 2.0, (1.0 - h) / 2.0, (1.0 + w) / 2.0, (1.0 + h) / 2.0], [1.0; 4], [radius, 2.0, 0.0, 0.0]);
         self.solid(r, radius);
     }
@@ -361,12 +364,13 @@ impl Ui {
         let (u, v) = ((tile % THUMBS) as f32 / n, (tile / THUMBS) as f32 / n);
         // Half a pixel in from the tile's edge, so the neighbours don't bleed in.
         let e = 0.5 / (THUMB * THUMBS) as f32;
+        let radius = radius * self.round;
         self.push(r, [u + e, v + e, u + 1.0 / n - e, v + 1.0 / n - e], [1.0; 4], [radius, 3.0, 0.0, 0.0]);
         self.solid(r, radius);
     }
 
     pub fn border(&mut self, r: [f32; 4], radius: f32, width: f32, color: [f32; 4]) {
-        self.push(r, [0.0; 4], color, [radius, 0.0, width, 0.0]);
+        self.push(r, [0.0; 4], color, [radius * self.round, 0.0, width, 0.0]);
     }
 
     /// `text` laid out once at `size` (logical pixels) and kept; at most 512 kept.
@@ -1148,6 +1152,30 @@ mod tests {
             let want = corner + (full[i] - corner) * 0.5;
             assert!((half[i] - want).abs() <= 1.0, "side {i}: {} not {want}", half[i]);
         }
+    }
+
+    /// A theme with sharp corners: everything the layout rounds goes square, a record stays round.
+    #[test]
+    fn a_themes_corners_round_everything_but_a_record() {
+        use super::Ui;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else { return };
+        let Ok((device, _)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else { return };
+        let picture = device.create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }).create_view(&Default::default());
+        let mut ui = Ui::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb, &picture);
+        ui.begin(1.0);
+        ui.round = 0.0;
+        let r = [10.0, 10.0, 100.0, 100.0];
+        ui.rect(r, 20.0, [1.0; 4]);
+        ui.border(r, 20.0, 2.0, [1.0; 4]);
+        ui.picture(r, 20.0, [1.0, 1.0]);
+        ui.record(r, 0.3);
+        // A quad is rect, uv, colour, then the corner radius.
+        let radii: Vec<f32> = ui.quads[ui.layer].iter().map(|q| q[12]).collect();
+        assert_eq!(radii, [0.0, 0.0, 0.0, 50.0]);
+        ui.begin(1.0);
+        ui.rect(r, 20.0, [1.0; 4]);
+        assert_eq!(ui.quads[ui.layer][0][12], 20.0, "a new frame starts round again");
     }
 
     #[test]
