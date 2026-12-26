@@ -76,7 +76,9 @@ fn fs(v: V) -> @location(0) vec4f {
     }
     if (v.extra.y > 0.5) {
         // Gamma-corrected alpha for crisp anti-aliased glyphs on sRGB targets.
-        a = pow(clamp(textureSampleLevel(atlas, samp, v.uv, 0.0).r, 0.0, 1.0), 0.78);
+        // Dark ink on a light ground, blended in light, comes out thin: its coverage is raised more.
+        let ink = dot(v.color.rgb, vec3f(0.2126, 0.7152, 0.0722)) < 0.18;
+        a = pow(clamp(textureSampleLevel(atlas, samp, v.uv, 0.0).r, 0.0, 1.0), select(0.78, 0.55, ink));
     } else {
         let r = min(v.extra.x, min(v.rect.z, v.rect.w) * 0.5);
         let d = rounded(v.local, v.rect.zw, r);

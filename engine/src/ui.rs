@@ -1029,8 +1029,8 @@ fn adapt_palette(c: [f32; 4], kind: f32, p: &Colors) -> [f32; 4] {
         // Words and icons. Faint white slides to the dim colour, which is already soft by itself.
         if luma > 0.45 {
             let t = ((c[3] - 0.45) / 0.45).clamp(0.0, 1.0);
-            let soft = (c[3] * 1.35).min(1.0);
-            paint(std::array::from_fn(|i| p.dim[i] + (p.text[i] - p.dim[i]) * t), soft + (c[3] - soft) * t)
+            // Faintness is the dim ink's job: the word itself is solid unless it is fading away.
+            paint(std::array::from_fn(|i| p.dim[i] + (p.text[i] - p.dim[i]) * t), (c[3] * 3.0).min(1.0))
         } else if c[3] > 0.65 {
             paint(p.raised, c[3])
         } else {
@@ -1226,6 +1226,14 @@ mod tests {
         ui.begin(1.0);
         ui.rect(r, 20.0, [1.0; 4]);
         assert_eq!(ui.quads[ui.layer][0][12], 20.0, "a new frame starts round again");
+    }
+
+    /// A painted theme's quiet words are its dim ink at full strength, not a ghost of it.
+    #[test]
+    fn quiet_words_keep_their_ink_on_a_painted_theme() {
+        let p = super::Colors { text: [0.1; 3], dim: [0.2; 3], raised: [0.8; 3] };
+        assert_eq!(super::adapt_palette([1.0, 1.0, 1.0, 0.5], 1.0, &p)[3], 1.0);
+        assert!(super::adapt_palette([1.0, 1.0, 1.0, 0.05], 1.0, &p)[3] < 0.2, "a word fading out still fades");
     }
 
     /// A theme can frame covers in the song's colour and fade them.

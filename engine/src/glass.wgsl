@@ -86,6 +86,12 @@ fn surface_is_srgb() -> bool {
     return (u32(u.cap.w + 0.5) & 1u) != 0u;
 }
 
+// Expressive's surface colour, in the light the window blends in.
+fn surface_light() -> vec3f {
+    let s = unpack(u.surface);
+    return select(s, pow(s, vec3f(2.2)), surface_is_srgb());
+}
+
 fn song_colour_off() -> bool {
     return (u32(u.cap.w + 0.5) & 2u) != 0u;
 }
@@ -226,7 +232,8 @@ fn fs_scene(v: V) -> @location(0) vec4f {
             // Smoked desktop glass without song colour: balanced veil so desktop shows through
             // cleanly while white text stays readable over busy windows.
             let veil = clamp(0.36 + 0.28 * luma(d), 0.36, 0.64) * mix(0.25, 1.0, smoothstep(0.0, 0.3, t));
-            var col = mix(d, vec3f(0.02, 0.02, 0.03), veil);
+            // Expressive is tinted with its scheme's surface, liquid glass smoked near black.
+            var col = mix(d, select(vec3f(0.02, 0.02, 0.03), surface_light(), st > 3.5), veil);
             // Thickness: a soft shadow where the bevel starts, a glint on its shoulder and a fine line
             // round the outline, lit from the top left. They take the desktop's colour, so over a dark
             // window they stay dim instead of turning into a white frame.
@@ -240,6 +247,9 @@ fn fs_scene(v: V) -> @location(0) vec4f {
         }
         if (light_bg()) {
             return vec4f(vec3f(0.97, 0.975, 0.985), 1.0);
+        }
+        if (st > 3.5) {
+            return vec4f(surface_light() * 0.68, 0.68);
         }
         if (song_colour_off()) {
             return vec4f(0.0, 0.0, 0.0, 1.0);

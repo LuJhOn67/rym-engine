@@ -763,6 +763,16 @@ mod tests {
         Uniforms { screen: [768.0, 256.0], k: 1.5, blur: 2.3, bend, disp: 0.19, band: 51.0, style: 10.0, cap: [0.0, 0.0, 1.0, flags(true, true, false) + more], ..Default::default() }
     }
 
+    /// Expressive over the live screen: the desktop shows through, tinted with the scheme's surface.
+    #[test]
+    fn expressive_lets_the_desktop_through() {
+        let u = Uniforms { style: 14.0, surface: rgb([20, 20, 90]), ..live(0.0, 0.0) };
+        let (Some(dark), Some(lit)) = (over_desk(u, Some(0)), over_desk(u, Some(255))) else { return };
+        let (d, l) = (dark.get_pixel(384, 128).0, lit.get_pixel(384, 128).0);
+        assert!(l[0] > d[0] + 40, "the desktop shows: {d:?} {l:?}");
+        assert!(d[2] > d[0] + 10, "the surface tints it: {d:?}");
+    }
+
     /// Over the live screen, the Refraction slider has to show in the middle of a capsule, not only
     /// along its rim: that is most of what there is to look at.
     #[test]
