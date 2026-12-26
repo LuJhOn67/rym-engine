@@ -64,6 +64,10 @@ pub struct Ui {
     pub fade: f32,
     /// The theme's corners: 1 as the layout draws them, 0 sharp. A record stays round.
     pub round: f32,
+    /// A theme that frames in one colour (the song's): every border takes it.
+    pub frame: Option<[f32; 3]>,
+    /// Covers lose most of their colour.
+    pub muted: bool,
     /// When true (Light Mode on pure white background), neutral white ink/surfaces flip to dark slate
     /// and dark frosted popups flip to light frosted white; covers and vivid accents stay untouched.
     pub light: bool,
@@ -217,7 +221,7 @@ impl Ui {
             shield: false,
             shift: [0.0; 2],
             fade: 1.0,
-            light: false, colors: None, accent: None, round: 1.0, invert: None, marked: Vec::new(), font: "Segoe UI",
+            light: false, colors: None, accent: None, round: 1.0, frame: None, muted: false, invert: None, marked: Vec::new(), font: "Segoe UI",
             clip: None,
             obstacles: Vec::new(),
             glyphs: HashMap::new(),
@@ -270,6 +274,7 @@ impl Ui {
         (self.modal, self.shield, self.menu_card) = (false, false, None);
         (self.layer, self.shift, self.fade, self.light, self.clip, self.round) = (OVER, [0.0; 2], 1.0, false, None, 1.0);
         self.invert = None;
+        (self.frame, self.muted) = (None, false);
         self.marked.clear();
     }
 
@@ -349,13 +354,13 @@ impl Ui {
         let (fx, fy) = ((r[2] / r[3]) / (size[0] / size[1]), (r[3] / r[2]) / (size[1] / size[0]));
         let (w, h) = if fx < 1.0 { (fx, 1.0) } else { (1.0, fy) };
         let radius = radius * self.round;
-        self.push(r, [(1.0 - w) / 2.0, (1.0 - h) / 2.0, (1.0 + w) / 2.0, (1.0 + h) / 2.0], [1.0; 4], [radius, 2.0, 0.0, 0.0]);
+        self.push(r, [(1.0 - w) / 2.0, (1.0 - h) / 2.0, (1.0 + w) / 2.0, (1.0 + h) / 2.0], [1.0; 4], [radius, 2.0, 0.0, f32::from(self.muted)]);
         self.solid(r, radius);
     }
 
     /// A square picture cut round and turned by `angle` radians: a record.
     pub fn record(&mut self, r: [f32; 4], angle: f32) {
-        self.push(r, [0.0, 0.0, 1.0, 1.0], [1.0; 4], [r[2] / 2.0, 2.0, angle, 0.0]);
+        self.push(r, [0.0, 0.0, 1.0, 1.0], [1.0; 4], [r[2] / 2.0, 2.0, angle, f32::from(self.muted)]);
         self.solid(r, r[2] / 2.0);
     }
 
@@ -403,12 +408,17 @@ impl Ui {
         // Half a pixel in from the tile's edge, so the neighbours don't bleed in.
         let e = 0.5 / (THUMB * THUMBS) as f32;
         let radius = radius * self.round;
-        self.push(r, [u + e, v + e, u + 1.0 / n - e, v + 1.0 / n - e], [1.0; 4], [radius, 3.0, 0.0, 0.0]);
+        self.push(r, [u + e, v + e, u + 1.0 / n - e, v + 1.0 / n - e], [1.0; 4], [radius, 3.0, 0.0, f32::from(self.muted)]);
         self.solid(r, radius);
     }
 
     pub fn border(&mut self, r: [f32; 4], radius: f32, width: f32, color: [f32; 4]) {
-        self.push(r, [0.0; 4], color, [radius * self.round, 0.0, width, 0.0]);
+        let extra = [radius * self.round, 0.0, width, 0.0];
+        let Some([red, green, blue]) = self.frame else { return self.push(r, [0.0; 4], color, extra) };
+        // The frame's colour as it is, and strong enough to be seen where the layout's was faint.
+        let (colors, light) = (self.colors.take(), std::mem::take(&mut self.light));
+        self.push(r, [0.0; 4], [red, green, blue, (color[3] * 3.0).min(0.85)], extra);
+        (self.colors, self.light) = (colors, light);
     }
 
     /// `text` laid out once at `size` (logical pixels) and kept; at most 512 kept.
@@ -1216,6 +1226,32 @@ mod tests {
         ui.begin(1.0);
         ui.rect(r, 20.0, [1.0; 4]);
         assert_eq!(ui.quads[ui.layer][0][12], 20.0, "a new frame starts round again");
+    }
+
+    /// A theme can frame covers in the song's colour and fade them.
+    #[test]
+    fn a_theme_frames_in_its_colour_and_fades_covers() {
+        use super::Ui;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else { return };
+        let Ok((device, _)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else { return };
+        let picture = device.create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }).create_view(&Default::default());
+        let mut ui = Ui::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb, &picture);
+        ui.begin(1.0);
+        (ui.frame, ui.muted) = (Some([1.0, 0.0, 0.0]), true);
+        let r = [10.0, 10.0, 100.0, 100.0];
+        ui.border(r, 20.0, 2.0, [1.0, 1.0, 1.0, 0.2]);
+        ui.picture(r, 20.0, [1.0, 1.0]);
+        ui.record(r, 0.3);
+        let q = &ui.quads[ui.layer];
+        assert_eq!(q[0][8..11], [1.0, 0.0, 0.0]);
+        assert!((q[0][11] - 0.6).abs() < 1e-6, "a faint border shows: {}", q[0][11]);
+        assert_eq!([q[0][15], q[1][15], q[2][15]], [0.0, 1.0, 1.0], "only the covers fade");
+        ui.begin(1.0);
+        ui.border(r, 20.0, 2.0, [1.0, 1.0, 1.0, 0.2]);
+        ui.picture(r, 20.0, [1.0, 1.0]);
+        let q = &ui.quads[ui.layer];
+        assert_eq!((q[0][8..12].to_vec(), q[1][15]), (vec![1.0, 1.0, 1.0, 0.2], 0.0), "a new frame starts plain");
     }
 
     /// A theme that inverts its chosen row: solid mark, the words on it in the other ink.

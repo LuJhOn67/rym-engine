@@ -16,7 +16,7 @@ struct Quad {
     @location(0) rect: vec4f,  // x, y, width, height in pixels
     @location(1) uv: vec4f,    // a letter's place in the atlas, 0 to 1 (u0, v0, u1, v1)
     @location(2) color: vec4f, // straight alpha
-    @location(3) extra: vec4f, // corner radius, kind (0 shape, 1 letter, 2 the cover, 3 a small cover), border width (a picture's turn, in radians), 0
+    @location(3) extra: vec4f, // corner radius, kind (0 shape, 1 letter, 2 the cover, 3 a small cover), border width (a picture's turn, in radians), 1 to fade a picture
     @location(4) clip: vec4f,  // nothing is drawn outside this (x, y, width, height)
 };
 
@@ -68,6 +68,9 @@ fn fs(v: V) -> @location(0) vec4f {
             c = textureSampleLevel(thumbs, samp, v.uv, 0.0).rgb;
         } else {
             c = textureSampleLevel(picture, samp, uv, 0.0).rgb;
+        }
+        if (v.extra.w > 0.5) {
+            c = mix(c, vec3f(dot(c, vec3f(0.3, 0.59, 0.11))), 0.7);
         }
         return vec4f(c * al, al);
     }
