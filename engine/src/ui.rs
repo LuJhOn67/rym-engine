@@ -67,6 +67,12 @@ pub struct Ui {
     /// When true (Light Mode on pure white background), neutral white ink/surfaces flip to dark slate
     /// and dark frosted popups flip to light frosted white; covers and vivid accents stay untouched.
     pub light: bool,
+    /// A theme that inverts what is chosen: the mark's colour and the ink of what is written on it.
+    pub invert: Option<[[f32; 3]; 2]>,
+    /// This frame's inverted marks, by layer, in window pixels.
+    marked: Vec<(usize, [f32; 4])>,
+    /// The font words are set in ([`Ui::set_font`]).
+    font: &'static str,
     /// A chosen theme's inks, put onto the white-on-dark drawing as it is pushed; before `light`.
     pub colors: Option<Colors>,
     /// What [`Ui::accent_rect`] paints with; `None`: white, like the rest.
@@ -211,7 +217,7 @@ impl Ui {
             shield: false,
             shift: [0.0; 2],
             fade: 1.0,
-            light: false, colors: None, accent: None, round: 1.0,
+            light: false, colors: None, accent: None, round: 1.0, invert: None, marked: Vec::new(), font: "Segoe UI",
             clip: None,
             obstacles: Vec::new(),
             glyphs: HashMap::new(),
@@ -263,6 +269,8 @@ impl Ui {
         self.obstacles.clear();
         (self.modal, self.shield, self.menu_card) = (false, false, None);
         (self.layer, self.shift, self.fade, self.light, self.clip, self.round) = (OVER, [0.0; 2], 1.0, false, None, 1.0);
+        self.invert = None;
+        self.marked.clear();
     }
 
     /// Whether `p` is on a widget (as of the last frame drawn).
@@ -282,17 +290,47 @@ impl Ui {
             x = x.round();
             y = y.round();
         }
-        let color = match self.colors {
+        let mut color = match self.colors {
             Some(p) => adapt_palette(color, extra[1], &p),
             None if self.light => adapt_light_color(color, extra[1]),
             None => color,
         };
+        if let Some([_, ink]) = self.invert {
+            let at = [x + r[2] / 2.0, y + r[3] / 2.0];
+            // A letter or an icon on a mark; a coloured one (the liked heart) keeps its colour.
+            let letter = extra[1] > 0.5 && extra[1] < 1.5 && color[..3].iter().fold(0.0f32, |m, v| m.max((v - color[0]).abs())) < 0.14;
+            if letter && self.marked.iter().any(|(l, m)| *l == self.layer && inside(*m, at)) {
+                color = [ink[0], ink[1], ink[2], color[3].max(0.85)];
+            }
+            // Something solid and taller drawn over a mark (a card, a popover) has it no more.
+            if extra[1] < 0.5 && extra[2] == 0.0 && color[3] >= 0.7 {
+                self.marked.retain(|(l, m)| !(*l == self.layer && r[3] > m[3] && x < m[0] + m[2] && m[0] < x + r[2] && y < m[1] + m[3] && m[1] < y + r[3]));
+            }
+        }
         let c = self.clip.unwrap_or(NO_CLIP);
         self.quads[self.layer].push([x, y, r[2], r[3], uv[0], uv[1], uv[2], uv[3], color[0], color[1], color[2], color[3] * self.fade, extra[0], extra[1], extra[2], extra[3], c[0], c[1], c[2], c[3]]);
     }
 
     pub fn rect(&mut self, r: [f32; 4], radius: f32, color: [f32; 4]) {
         self.push(r, [0.0; 4], color, [radius * self.round, 0.0, 0.0, 0.0]);
+    }
+
+    /// The mark on the chosen tab or row. With [`Ui::invert`] it is solid and what is written
+    /// on it from now turns to the other ink; else a plain [`Ui::rect`] of `color`.
+    pub fn chosen(&mut self, r: [f32; 4], radius: f32, color: [f32; 4]) {
+        let Some([[red, green, blue], _]) = self.invert else { return self.rect(r, radius, color) };
+        let (colors, light) = (self.colors.take(), std::mem::take(&mut self.light));
+        self.rect(r, radius, [red, green, blue, 1.0]);
+        (self.colors, self.light) = (colors, light);
+        self.marked.push((self.layer, [r[0] + self.shift[0], r[1] + self.shift[1], r[2], r[3]]));
+    }
+
+    /// Words from now on are set in `font` (the system's own if it isn't installed).
+    pub fn set_font(&mut self, font: &'static str) {
+        if self.font != font {
+            self.font = font;
+            self.layouts.clear();
+        }
     }
 
     /// A [`Ui::rect`] in the accent colour (a bar's filled part), at opacity `a`. The accent is
@@ -384,7 +422,7 @@ impl Ui {
             let mut buf = Buffer::new(fonts, Metrics::new(px, px * 1.3));
             buf.set_wrap(Wrap::None);
             buf.set_size(None, None);
-            buf.set_text(text, &Attrs::new().family(Family::Name("Segoe UI")), Shaping::Advanced, None);
+            buf.set_text(text, &Attrs::new().family(Family::Name(self.font)), Shaping::Advanced, None);
             buf.shape_until_scroll(fonts, false);
             self.layouts.insert(key.clone(), buf);
         }
@@ -644,6 +682,8 @@ impl Ui {
         if items.is_empty() {
             return None;
         }
+        // Nothing under the menu turns the menu's own words.
+        self.marked.clear();
         // The menu is what the rest is standing still for.
         self.modal = false;
         let k = self.k;
@@ -1176,6 +1216,31 @@ mod tests {
         ui.begin(1.0);
         ui.rect(r, 20.0, [1.0; 4]);
         assert_eq!(ui.quads[ui.layer][0][12], 20.0, "a new frame starts round again");
+    }
+
+    /// A theme that inverts its chosen row: solid mark, the words on it in the other ink.
+    #[test]
+    fn words_on_the_chosen_row_turn_to_the_other_ink() {
+        use super::Ui;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else { return };
+        let Ok((device, _)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else { return };
+        let picture = device.create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }).create_view(&Default::default());
+        let mut ui = Ui::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb, &picture);
+        ui.begin(1.0);
+        ui.invert = Some([[0.2; 3], [0.9; 3]]);
+        let letter = |ui: &mut Ui, y: f32| ui.push([10.0, y, 8.0, 8.0], [0.0; 4], [1.0; 4], [0.0, 1.0, 0.0, 0.0]);
+        let last = |ui: &Ui| ui.quads[ui.layer].last().unwrap()[8];
+        ui.chosen([0.0, 0.0, 100.0, 20.0], 4.0, [1.0, 1.0, 1.0, 0.1]);
+        assert_eq!(last(&ui), 0.2, "a solid mark");
+        letter(&mut ui, 5.0);
+        assert_eq!(last(&ui), 0.9, "on the row");
+        letter(&mut ui, 50.0);
+        assert_eq!(last(&ui), 1.0, "off the row");
+        // A card drawn over the row has the row no more.
+        ui.rect([0.0, 0.0, 200.0, 100.0], 8.0, [0.1, 0.1, 0.1, 0.96]);
+        letter(&mut ui, 5.0);
+        assert_eq!(last(&ui), 1.0);
     }
 
     #[test]
