@@ -433,8 +433,8 @@ mod tests {
         let under = crate::glass::texture(&device, &queue, w, h, format, back);
         let dummy = crate::glass::texture(&device, &queue, 1, 1, format, &[0; 4]);
         let views = std::array::from_fn(|_| dummy.clone());
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 336, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let mut u = [0.0f32; 84];
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 352, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let mut u = [0.0f32; 88];
         (u[0], u[1], u[13]) = (w as f32, h as f32, k);
         queue.write_buffer(&uniforms, 0, bytemuck::cast_slice(&u));
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });

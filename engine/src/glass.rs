@@ -47,7 +47,19 @@ pub struct Uniforms {
     /// Corner radius, layer (0 or 1; 2 the menu; -1 unused), icon (0 none, 1 back, 2 play,
     /// 3 pause, 4 next), glow (0 to 1).
     pub info: [[f32; 4]; SHAPES],
+    /// A colour theme's extras: the pane's colour and the line's (see [`rgb`]), how far its
+    /// pattern has fallen (logical pixels), and [`FLAT`], [`HARD_SHADOW`], [`VIGNETTE`], [`HEARTBEAT`].
+    pub deco: [f32; 4],
 }
+
+/// In `Uniforms::deco[3]`: panes are solid with an edge in the line colour, not glass.
+pub const FLAT: f32 = 1.0;
+/// Their shadow is a second pane in the line colour, down and to the right, unsoftened.
+pub const HARD_SHADOW: f32 = 2.0;
+/// The themed background's edges darken.
+pub const VIGNETTE: f32 = 4.0;
+/// A glow of the line colour in the middle, `Uniforms::surface` strong.
+pub const HEARTBEAT: f32 = 8.0;
 
 /// Liquid glass, no shapes: set what the app needs over this.
 impl Default for Uniforms {
@@ -69,6 +81,7 @@ impl Default for Uniforms {
             cap: [0.0; 4],
             rect: [[0.0; 4]; SHAPES],
             info: [[0.0, -1.0, 0.0, 0.0]; SHAPES],
+            deco: [0.0; 4],
         }
     }
 }
@@ -107,7 +120,7 @@ pub struct Areas {
 pub struct Glass {
     /// 0 the background, 1 the panel's text, 2 the cover (for [`ui::Ui::new`]), 3 a 1x1
     /// stand-in, 4 the song bar's text. Write into their textures; don't replace them.
-    pub views: [wgpu::TextureView; 5],
+    pub views: [wgpu::TextureView; 6],
     /// The screen behind the window, one texture per place of the capture ring (see `capture`).
     pub desk_tex: Vec<wgpu::Texture>,
     pub desk_idx: Option<usize>,
@@ -145,7 +158,7 @@ impl Glass {
     /// text, the cover and the song bar's text (a 1x1 [`texture`] for what the app doesn't have).
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, size: [u32; 2], [background, text, cover, bar_text]: [wgpu::TextureView; 4]) -> Glass {
         let stand_in = texture(device, queue, 1, 1, wgpu::TextureFormat::Rgba8Unorm, &[0; 4]);
-        let views = [background, text, cover, stand_in, bar_text];
+        let views = [background, text, cover, stand_in.clone(), bar_text, stand_in];
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::MirrorRepeat,
             address_mode_v: wgpu::AddressMode::MirrorRepeat,
@@ -222,6 +235,14 @@ impl Glass {
                 .create_view(&Default::default())
         };
         self.targets = [target(), target()];
+        self.rebind(device);
+    }
+
+    /// The theme's pattern, tiled over its background (`None`: a plain one).
+    pub fn set_pattern(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, tile: Option<(u32, u32, &[u8])>) {
+        let format = if self.format.is_srgb() { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm };
+        let (w, h, px) = tile.unwrap_or((1, 1, &[0; 4]));
+        self.views[5] = texture(device, queue, w, h, format, px);
         self.rebind(device);
     }
 
@@ -342,7 +363,7 @@ fn begin<'e>(enc: &'e mut wgpu::CommandEncoder, target: &wgpu::TextureView) -> w
     })
 }
 
-pub(crate) fn make_bind(g: (&wgpu::Device, &wgpu::BindGroupLayout, &wgpu::Buffer, &wgpu::Sampler, &[wgpu::TextureView; 5], &wgpu::TextureView), under: &wgpu::TextureView) -> wgpu::BindGroup {
+pub(crate) fn make_bind(g: (&wgpu::Device, &wgpu::BindGroupLayout, &wgpu::Buffer, &wgpu::Sampler, &[wgpu::TextureView; 6], &wgpu::TextureView), under: &wgpu::TextureView) -> wgpu::BindGroup {
     let (device, layout, uniforms, sampler, views, desk) = g;
     let view = |binding, v| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(v) };
     device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -357,6 +378,7 @@ pub(crate) fn make_bind(g: (&wgpu::Device, &wgpu::BindGroupLayout, &wgpu::Buffer
             view(5, under),
             view(6, &views[4]),
             view(7, desk),
+            view(8, &views[5]),
         ],
     })
 }
@@ -377,6 +399,7 @@ pub(crate) fn glass_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             entry(5, texture),
             entry(6, texture),
             entry(7, texture),
+            entry(8, texture),
         ],
     })
 }
@@ -453,7 +476,7 @@ mod tests {
 
     #[test]
     fn the_numbers_are_the_size_and_order_the_shader_reads() {
-        assert_eq!(size_of::<Uniforms>(), 336);
+        assert_eq!(size_of::<Uniforms>(), 352);
         assert_eq!(std::mem::offset_of!(Uniforms, cap), 64);
         assert_eq!(std::mem::offset_of!(Uniforms, rect), 80);
         assert_eq!(std::mem::offset_of!(Uniforms, info), 208);
@@ -480,6 +503,57 @@ mod tests {
         for (got, want) in p.iter().zip([0xdau8, 0xd4, 0xbb]) {
             assert!(got.abs_diff(want) <= 3, "painted {p:?}");
         }
+    }
+
+    /// A square theme's frame: a solid pane with an inked edge and a hard shadow, over a
+    /// background that carries the theme's pattern. Skipped where there is no graphics card.
+    #[test]
+    fn a_flat_theme_draws_solid_panes_hard_shadows_and_its_pattern() {
+        const W: u32 = 256;
+        const H: u32 = 192;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else { return };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else { return };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let blank = || texture(&device, &queue, 1, 1, wgpu::TextureFormat::Rgba8Unorm, &[0; 4]);
+        let mut glass = Glass::new(&device, &queue, format, [W, H], [blank(), blank(), blank(), blank()]);
+        let mut ui = ui::Ui::new(&device, format, &glass.views[2]);
+        let (bg, panel, ink) = ([0xd1u8, 0xcd, 0xb7], [0xdcu8, 0xd8, 0xc0], [0x45u8, 0x41, 0x38]);
+        let mut u = Uniforms { screen: [W as f32, H as f32], tint: rgb(bg), cap: [0.0, 0.0, 0.0, flags(true, true, false) + THEMED], deco: [rgb(panel), rgb(ink), 0.0, FLAT + HARD_SHADOW], ..Default::default() };
+        (u.rect[0], u.info[0]) = ([60.0, 50.0, 100.0, 60.0], [0.0, 0.0, 0.0, 0.0]);
+        let areas = Areas { glass0: [0.0, 0.0, W as f32, H as f32], ..Default::default() };
+        let mut shoot = |glass: &mut Glass| {
+            ui.begin(1.0);
+            glass.write(&queue, &u, &[]);
+            let size = wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 };
+            let target = device.create_texture(&wgpu::TextureDescriptor { label: None, size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[] });
+            let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (W * H * 4) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+            let view = target.create_view(&Default::default());
+            let mut enc = device.create_command_encoder(&Default::default());
+            glass.behind(&device, &queue, &mut enc, &mut ui, &areas);
+            glass.onto(&device, &queue, &mut enc, &mut ui, &areas, &view);
+            ui.end();
+            enc.copy_texture_to_buffer(target.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &read, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 4), rows_per_image: None } }, size);
+            queue.submit([enc.finish()]);
+            read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let px = read.slice(..).get_mapped_range().unwrap().to_vec();
+            image::RgbaImage::from_raw(W, H, px).unwrap()
+        };
+        let near = |p: &image::RgbaImage, x: u32, y: u32, want: [u8; 3]| {
+            let got = p.get_pixel(x, y).0;
+            assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 4), "at {x},{y}: {got:?} is not {want:?}");
+        };
+        let flat = shoot(&mut glass);
+        near(&flat, 110, 80, panel);
+        near(&flat, 61, 80, ink);
+        near(&flat, 20, 80, bg);
+        assert!(flat.get_pixel(163, 112).0[0] < bg[0] - 30, "a hard shadow below and to the right: {:?}", flat.get_pixel(163, 112).0);
+        near(&flat, 169, 119, bg);
+        glass.set_pattern(&device, &queue, Some((2, 2, &[200, 30, 30, 255].repeat(4))));
+        near(&shoot(&mut glass), 20, 80, [200, 30, 30]);
+        glass.set_pattern(&device, &queue, None);
+        near(&shoot(&mut glass), 20, 80, bg);
     }
 
     /// A whole frame with no window: a panel of glass, then the same with one drop in a corner,
@@ -574,7 +648,7 @@ mod tests {
         ui.menu(&mut fonts, [90.0, 60.0], [w as f32, h as f32], &items, true);
         let card = ui.menu_card.expect("a glass menu says where its pane goes");
 
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 336, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 352, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let layout = glass_layout(&device);
         let views = std::array::from_fn(|_| dummy.clone());
@@ -618,7 +692,7 @@ mod tests {
         let (min, max, ..) = inside(&behind);
         assert!(max - min > 150, "the words behind are bright on dark ({min}..{max})");
         for (flags, light) in [(0.0f32, false), (4.0, true)] {
-            let mut u = [0.0f32; 84];
+            let mut u = [0.0f32; 88];
             (u[0], u[1], u[2], u[3], u[4], u[5]) = (w as f32, h as f32, 1.0, 1.0, -1000.0, -1000.0);
             (u[6], u[7], u[13], u[14], u[19]) = (1.83, 17.0, 1.5, 10.0, flags);
             u[20 + 7 * 4..20 + 8 * 4].copy_from_slice(&card);

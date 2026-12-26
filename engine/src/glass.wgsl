@@ -29,6 +29,7 @@ struct U {
     cap: vec4f,    // the desktop behind the window: its corner in the monitor's pixels (x, y), on (z), sRGB surface (w)
     rect: array<vec4f, 8>,   // x, y, width, height in pixels
     info: array<vec4f, 8>,   // corner radius, layer (0, 1; -1 unused), icon, glow
+    deco: vec4f,             // a theme's pane and line colours, its pattern's fall, effects (see glass.rs)
 };
 
 @group(0) @binding(0) var<uniform> u: U;
@@ -38,6 +39,11 @@ struct U {
 @group(0) @binding(5) var under_t: texture_2d<f32>;
 @group(0) @binding(6) var bartxt: texture_2d<f32>;
 @group(0) @binding(7) var desk_t: texture_2d<f32>;
+@group(0) @binding(8) var pat_t: texture_2d<f32>;
+
+fn effect(bit: u32) -> bool {
+    return (u32(u.deco.w + 0.5) & bit) != 0u;
+}
 
 struct V {
     @builtin(position) pos: vec4f,
@@ -111,9 +117,49 @@ fn themed() -> bool {
     return (u32(u.cap.w + 0.5) & 16u) != 0u;
 }
 
+// A chosen theme's background: its colour, its pattern tiled (and fallen), and its effects.
+fn themed_bg(p: vec2f) -> vec3f {
+    var c = pow(unpack(u.tint), vec3f(2.2));
+    let size = vec2i(textureDimensions(pat_t));
+    if (size.x > 1) {
+        let at = vec2i(floor(p / u.k - vec2f(0.0, u.deco.z)));
+        let t = textureLoad(pat_t, ((at % size) + size) % size, 0);
+        c = mix(c, t.rgb, t.a);
+    }
+    if (effect(8u)) {
+        let far = distance(p, u.screen * 0.5) / (0.45 * min(u.screen.x, u.screen.y));
+        c += pow(unpack(u.deco.y), vec3f(2.2)) * exp(-far * far) * (0.06 + 0.25 * u.surface);
+    }
+    if (effect(4u)) {
+        c *= mix(1.0, 0.4, smoothstep(0.28, 0.92, length((p / u.screen - 0.5) * vec2f(1.0, 1.08))));
+    }
+    return c;
+}
+
+// A square theme's pane: solid, an edge in the line colour, and (NieR) a hard shadow. `d` is the
+// pane's distance, `below` the same shape's moved down and right.
+fn flat_pane(d: f32, below: f32, inner: bool) -> vec4f {
+    let line = pow(unpack(u.deco.y), vec3f(2.2));
+    if (d > 0.5) {
+        if (effect(2u) && !inner && below < 0.5) {
+            return vec4f(line, 1.0) * 0.45;
+        }
+        return vec4f(0.0);
+    }
+    var col = pow(unpack(u.deco.x), vec3f(2.2));
+    if (inner) {
+        col = mix(col, line, 0.15);
+    }
+    if (-d < 2.0 * u.k) {
+        col = line;
+    }
+    let a = clamp(0.5 - d, 0.0, 1.0);
+    return vec4f(col * a, a);
+}
+
 fn atmosphere(p: vec2f) -> vec4f {
     if (themed()) {
-        return vec4f(pow(unpack(u.tint), vec3f(2.2)), 1.0);
+        return vec4f(themed_bg(p), 1.0);
     }
     if (light_bg()) {
         return vec4f(vec3f(0.97, 0.975, 0.985), 1.0);
@@ -350,6 +396,20 @@ fn fs_copy(v: V) -> @location(0) vec4f {
 fn fs_glass(v: V) -> @location(0) vec4f {
     let p = v.pos.xy;
     let d = sd(p, v.layer);
+    if (effect(1u)) {
+        var pane = flat_pane(d, sd(p - vec2f(6.0 * u.k), v.layer), v.layer == 1u);
+        if (d <= 0.5) {
+            let line = pow(unpack(u.deco.y), vec3f(2.2));
+            var glow = icon(p, v.layer);
+            for (var i = 0u; i < SHAPES; i++) {
+                if (u.info[i].y == f32(v.layer) && rounded(p, u.rect[i], u.info[i].x) < 0.0) {
+                    glow = max(glow, 0.12 * u.info[i].w);
+                }
+            }
+            pane = vec4f(mix(pane.rgb, line * pane.a, glow), pane.a);
+        }
+        return pane;
+    }
     // Outside: a soft shadow below the glass.
     if (d > 0.5) {
         // The shadow is gone (under 1/255) this far out.
@@ -498,6 +558,9 @@ fn fs_menu(v: V) -> @location(0) vec4f {
     let r = u.rect[7];
     let radius = u.info[7].x;
     let d = rounded(p, r, radius);
+    if (effect(1u)) {
+        return flat_pane(d, rounded(p - vec2f(6.0 * u.k), r, radius), false);
+    }
     // Outside: a soft shadow under the pane, gone about 100 px out.
     if (d > 0.5) {
         let below = rounded(p - vec2f(0.0, 8.0 * u.k), r, radius);
