@@ -327,10 +327,15 @@ impl Ui {
     /// on it from now turns to the other ink; else a plain [`Ui::rect`] of `color`.
     pub fn chosen(&mut self, r: [f32; 4], radius: f32, color: [f32; 4]) {
         let Some([[red, green, blue], _]) = self.invert else { return self.rect(r, radius, color) };
-        let (colors, light) = (self.colors.take(), std::mem::take(&mut self.light));
-        self.rect(r, radius, [red, green, blue, 1.0]);
-        (self.colors, self.light) = (colors, light);
+        self.as_is(|ui| ui.rect(r, radius, [red, green, blue, 1.0]));
         self.marked.push((self.layer, [r[0] + self.shift[0], r[1] + self.shift[1], r[2], r[3]]));
+    }
+
+    /// What `draw` draws keeps its colours, theme or not: a pair that already reads.
+    pub fn as_is(&mut self, draw: impl FnOnce(&mut Self)) {
+        let (colors, light) = (self.colors.take(), std::mem::take(&mut self.light));
+        draw(self);
+        (self.colors, self.light) = (colors, light);
     }
 
     /// Words from now on are set in `font` (the system's own if it isn't installed).
@@ -1293,6 +1298,26 @@ mod tests {
         ui.chosen([0.0, 0.0, 100.0, 20.0], 4.0, [1.0, 1.0, 1.0, 0.1]);
         letter(&mut ui, 5.0);
         assert_eq!(last(&ui), 0.9, "the mark's own ink, not the pale dim or text");
+    }
+
+    #[test]
+    fn a_stand_ins_colours_are_kept_as_given() {
+        use super::Ui;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else { return };
+        let Ok((device, _)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else { return };
+        let picture = device.create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }).create_view(&Default::default());
+        let mut ui = Ui::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb, &picture);
+        ui.begin(1.0);
+        ui.colors = Some(super::Colors { text: [0.637, 0.611, 0.474], dim: [0.39, 0.37, 0.29], raised: [0.013, 0.012, 0.009] });
+        let red = |ui: &Ui| ui.quads[ui.layer].last().unwrap()[8];
+        ui.as_is(|ui| {
+            ui.rect([0.0, 0.0, 8.0, 8.0], 0.0, [0.8, 0.8, 0.75, 1.0]);
+            assert_eq!(red(ui), 0.8);
+        });
+        // And the theme is back afterwards.
+        ui.rect([0.0, 0.0, 8.0, 8.0], 0.0, [0.8, 0.8, 0.75, 1.0]);
+        assert_eq!(red(&ui), 0.637);
     }
 
     #[test]
