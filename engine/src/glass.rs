@@ -60,6 +60,8 @@ pub const HARD_SHADOW: f32 = 2.0;
 pub const VIGNETTE: f32 = 4.0;
 /// A glow of the line colour in the middle, `Uniforms::surface` strong.
 pub const HEARTBEAT: f32 = 8.0;
+/// The themed background is NieR's: a fine grid and a sight, drawn in the line colour.
+pub const HUD: f32 = 16.0;
 
 /// Liquid glass, no shapes: set what the app needs over this.
 impl Default for Uniforms {
@@ -554,6 +556,60 @@ mod tests {
         near(&shoot(&mut glass), 20, 80, [200, 30, 30]);
         glass.set_pattern(&device, &queue, None);
         near(&shoot(&mut glass), 20, 80, bg);
+    }
+
+    /// NieR's background: paper with a fine grid, sighting rings and a red square at their
+    /// centre. `HUD_PREVIEW=out.png` keeps the picture. Skipped without a graphics card.
+    #[test]
+    fn niers_background_has_its_sighting_rings() {
+        const W: u32 = 1280;
+        const H: u32 = 720;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else { return };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else { return };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let blank = || texture(&device, &queue, 1, 1, wgpu::TextureFormat::Rgba8Unorm, &[0; 4]);
+        let mut glass = Glass::new(&device, &queue, format, [W, H], [blank(), blank(), blank(), blank()]);
+        let mut ui = ui::Ui::new(&device, format, &glass.views[2]);
+        let areas = Areas { glass0: [0.0, 0.0, W as f32, H as f32], ..Default::default() };
+        let mut shoot = |bg: [u8; 3], ink: [u8; 3]| {
+            let u = Uniforms { screen: [W as f32, H as f32], tint: rgb(bg), cap: [0.0, 0.0, 0.0, flags(true, true, false) + THEMED], deco: [rgb(bg), rgb(ink), 0.0, FLAT + HUD], ..Default::default() };
+            ui.begin(1.0);
+            glass.write(&queue, &u, &[]);
+            let size = wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 };
+            let target = device.create_texture(&wgpu::TextureDescriptor { label: None, size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[] });
+            let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (W * H * 4) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+            let view = target.create_view(&Default::default());
+            let mut enc = device.create_command_encoder(&Default::default());
+            glass.behind(&device, &queue, &mut enc, &mut ui, &areas);
+            glass.onto(&device, &queue, &mut enc, &mut ui, &areas, &view);
+            ui.end();
+            enc.copy_texture_to_buffer(target.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &read, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 4), rows_per_image: None } }, size);
+            queue.submit([enc.finish()]);
+            read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let px = read.slice(..).get_mapped_range().unwrap().to_vec();
+            image::RgbaImage::from_raw(W, H, px).unwrap()
+        };
+        let paper = shoot([0xd1, 0xcd, 0xb7], [0x45, 0x41, 0x38]);
+        let night = shoot([0x14, 0x13, 0x10], [0xd1, 0xcd, 0xb7]);
+        if let Ok(path) = std::env::var("HUD_PREVIEW") {
+            paper.save(&path).unwrap();
+            night.save(path.replace(".png", "-night.png")).unwrap();
+        }
+        // The rings' centre: three quarters across, half way down.
+        let centre = ((W as f32 * 0.734) as u32, H / 2);
+        for (picture, plain) in [(&paper, 0xd1u8), (&night, 0x14)] {
+            let red = picture.get_pixel(centre.0, centre.1).0;
+            assert!(red[0] > 150 && red[1] < 130 && red[2] < 110, "the red square: {red:?}");
+            // Between the grid's lines, away from the rings: close to the theme's own colour.
+            let open = picture.get_pixel(W / 4 + 3, H / 4 + 3).0;
+            assert!(open[0].abs_diff(plain) < 24, "paper: {open:?}");
+            // The crosshair above the centre is drawn in the line colour.
+            let line = picture.get_pixel(centre.0, H / 5).0;
+            let beside = picture.get_pixel(centre.0 + 3, H / 5 + 3).0;
+            assert!(line[0].abs_diff(beside[0]) > 8, "a line: {line:?} beside {beside:?}");
+        }
     }
 
     /// A whole frame with no window: a panel of glass, then the same with one drop in a corner,

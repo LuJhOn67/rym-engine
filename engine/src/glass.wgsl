@@ -123,8 +123,43 @@ fn themed() -> bool {
     return (u32(u.cap.w + 0.5) & 16u) != 0u;
 }
 
+// How much of a `width` wide line covers a pixel `d` from its middle.
+fn line_at(d: f32, width: f32) -> f32 {
+    return clamp(width * 0.5 + 0.5 - d, 0.0, 1.0);
+}
+
+// NieR's background, drawn rather than shipped as a picture: paper with a fine grid, darker at
+// the edges, and a sight to the right. Mixed in sRGB, so the ink is as quiet on black as on paper.
+fn hud(p: vec2f) -> vec3f {
+    var c = unpack(u.tint) * mix(1.03, 0.9, smoothstep(0.1, 0.75, distance(p / u.screen, vec2f(0.46, 0.5))));
+    let s = min(u.screen.y, u.screen.x * 0.5625);
+    let w = max(u.k, 1.0);
+    let q = p - u.screen * vec2f(0.734, 0.5);
+    let r = length(q);
+    let deg = degrees(atan2(q.y, q.x));
+    let cell = p % vec2f(8.0 * u.k);
+    var a = 0.05 * step(min(cell.x, cell.y), w);
+    if (max(abs(q.x), abs(q.y)) < 0.375 * s) {
+        a = max(a, 0.3 * line_at(min(abs(q.x), abs(q.y)), w));
+    }
+    a = max(a, 0.3 * line_at(abs(r - 0.3125 * s), w));
+    a = max(a, 0.3 * line_at(abs(r - 0.292 * s), 2.0 * w));
+    a = max(a, 0.3 * line_at(abs(r - 0.083 * s), w));
+    if ((deg > -160.0 && deg < -70.0) || (deg > 20.0 && deg < 80.0)) {
+        a = max(a, 0.22 * line_at(abs(r - 0.25 * s), 0.0104 * s));
+    }
+    c = mix(c, unpack(u.deco.y), a);
+    if (max(abs(q.x), abs(q.y)) < 0.0056 * s) {
+        c = vec3f(0.804, 0.4, 0.306);
+    }
+    return pow(c, vec3f(2.2));
+}
+
 // A chosen theme's background: its colour, its pattern tiled (and fallen), and its effects.
 fn themed_bg(p: vec2f) -> vec3f {
+    if (effect(16u)) {
+        return hud(p);
+    }
     var c = pow(unpack(u.tint), vec3f(2.2));
     let size = vec2i(textureDimensions(pat_t));
     if (size.x > 1) {

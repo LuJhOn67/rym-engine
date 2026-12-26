@@ -295,6 +295,9 @@ impl Ui {
             x = x.round();
             y = y.round();
         }
+        // A coloured word or icon (the liked heart) keeps its colour on a mark. Asked of what was
+        // drawn, not of the theme's ink: a pale ink is not neutral itself.
+        let neutral = color[..3].iter().fold(0.0f32, |m, v| m.max((v - color[0]).abs())) < 0.14;
         let mut color = match self.colors {
             Some(p) => adapt_palette(color, extra[1], &p),
             None if self.light => adapt_light_color(color, extra[1]),
@@ -302,8 +305,8 @@ impl Ui {
         };
         if let Some([_, ink]) = self.invert {
             let at = [x + r[2] / 2.0, y + r[3] / 2.0];
-            // A letter or an icon on a mark; a coloured one (the liked heart) keeps its colour.
-            let letter = extra[1] > 0.5 && extra[1] < 1.5 && color[..3].iter().fold(0.0f32, |m, v| m.max((v - color[0]).abs())) < 0.14;
+            // A letter or an icon on a mark.
+            let letter = extra[1] > 0.5 && extra[1] < 1.5 && neutral;
             if letter && self.marked.iter().any(|(l, m)| *l == self.layer && inside(*m, at)) {
                 color = [ink[0], ink[1], ink[2], color[3].max(0.85)];
             }
@@ -1285,6 +1288,11 @@ mod tests {
         ui.rect([0.0, 0.0, 200.0, 100.0], 8.0, [0.1, 0.1, 0.1, 0.96]);
         letter(&mut ui, 5.0);
         assert_eq!(last(&ui), 1.0);
+        // A pale ink (night NieR's) is still a word, not a coloured mark like the liked heart.
+        ui.colors = Some(super::Colors { text: [0.637, 0.611, 0.474], dim: [0.39, 0.37, 0.29], raised: [0.013, 0.012, 0.009] });
+        ui.chosen([0.0, 0.0, 100.0, 20.0], 4.0, [1.0, 1.0, 1.0, 0.1]);
+        letter(&mut ui, 5.0);
+        assert_eq!(last(&ui), 0.9, "the mark's own ink, not the pale dim or text");
     }
 
     #[test]
