@@ -24,13 +24,16 @@
 
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HANDLE, HMODULE, HWND, LUID, RECT};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Foundation::{HANDLE, HMODULE, HWND, LPARAM, LRESULT, LUID, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmFlush, DwmGetWindowAttribute};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WM_SYSCOMMAND};
 use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDPREV, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, WS_EX_LAYERED, WS_EX_TRANSPARENT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
@@ -351,13 +354,25 @@ impl Worker {
         let mut lost = 0u32;
         // Never gives up on its own: after a long full-screen game the screen comes back, and so does the glass.
         while !stop.load(Ordering::Relaxed) {
+            // The animation is over: leave the window out of the picture again.
+            if !held() {
+                let owed = OWED.swap(0, Ordering::Relaxed);
+                if owed != 0 {
+                    let _ = hide_from_capture(owed, true);
+                    wake();
+                }
+            }
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res: Option<IDXGIResource> = None;
             match self.dupl.AcquireNextFrame(100, &mut info, &mut res) {
                 Ok(()) => {
                     lost = 0;
                     // 0: only the pointer moved. The pointer is not in the picture anyway.
+                    // While it animates the window is in its own picture (and a moment after): keep
+                    // the last one.
+                    let until = HELD_UNTIL.load(Ordering::Relaxed);
                     if info.LastPresentTime != 0
+                        && (until == 0 || now_ms() >= until + 100)
                         && let Some(frame) = res.as_ref().and_then(|r| r.cast::<ID3D11Texture2D>().ok())
                     {
                         let next = (published.load(Ordering::Relaxed) + 1) % RING;
@@ -525,12 +540,61 @@ pub fn selftest() {
     println!("middle 64x64: average rgb ({}, {}, {}), {lit}/4096 not black, {} different colours", sum[0] / 4096, sum[1] / 4096, sum[2] / 4096, distinct.len());
 }
 
+/// Until when ([`now_ms`]) the window is let into captures for Windows to animate it.
+static HELD_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// The window to leave out again when that time is up; 0: none.
+static OWED: AtomicIsize = AtomicIsize::new(0);
+
+fn now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// An animation is under way: don't leave the window out of captures yet.
+pub fn held() -> bool {
+    now_ms() < HELD_UNTIL.load(Ordering::Relaxed)
+}
+
+/// Windows animates a window from its picture, and one left out of captures has none: it just
+/// jumps. Call before it is minimized, maximized, restored, hidden or closed.
+pub fn let_animate(hwnd: isize) {
+    HELD_UNTIL.store(now_ms() + 400, Ordering::Relaxed);
+    let h = HWND(hwnd as *mut c_void);
+    let mut got = 0u32;
+    let excluded = unsafe { GetWindowDisplayAffinity(h, &mut got) }.is_ok() && got == WDA_EXCLUDEFROMCAPTURE.0;
+    if excluded && hide_from_capture(hwnd, false).is_ok() {
+        OWED.store(hwnd, Ordering::Relaxed);
+        // Composed with the window back in it before the animation takes its picture.
+        unsafe {
+            let _ = DwmFlush();
+        }
+    }
+}
+
+/// Minimize, maximize, restore and close (SC_*; the low four bits are the system's own).
+fn animates(command: usize) -> bool {
+    matches!(command & 0xFFF0, 0xF020 | 0xF030 | 0xF120 | 0xF060)
+}
+
+/// The taskbar, Win+Down and Alt+F4 reach the window as commands, before Windows animates it.
+/// Call once, on the window's own thread.
+pub fn watch_system_commands(hwnd: isize) {
+    unsafe extern "system" fn watch(h: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+        if msg == WM_SYSCOMMAND && animates(w.0) {
+            let_animate(h.0 as isize);
+        }
+        unsafe { DefSubclassProc(h, msg, w, l) }
+    }
+    unsafe {
+        let _ = SetWindowSubclass(HWND(hwnd as *mut c_void), Some(watch), 1, 0);
+    }
+}
+
 /// Hides the window from screenshots, recordings and screen sharing (and shows it again). The glass
 /// looks at the screen WITHOUT the window; this is how it is left out of the picture. It is read
 /// back, because if Windows says no the glass would see itself and wash out to white.
 pub fn hide_from_capture(hwnd: isize, hide: bool) -> Result<(), String> {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_NONE};
     unsafe {
         let h = HWND(hwnd as *mut c_void);
         SetWindowDisplayAffinity(h, if hide { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }).map_err(|e| format!("SetWindowDisplayAffinity: {e}"))?;
@@ -717,5 +781,22 @@ mod tests {
         assert!(starting.poll().is_some_and(|r| r.is_err()));
         drop(std::mem::replace(starting, Starting::launch(|_, _| {}).unwrap()));
         assert!(saw.recv_timeout(Duration::from_secs(2)).is_ok(), "the worker was not told to stop");
+    }
+}
+
+#[cfg(test)]
+mod animation_tests {
+    #[test]
+    fn the_window_is_let_back_for_windows_to_animate() {
+        use super::{animates, held, let_animate};
+        // SC_MINIMIZE, SC_MAXIMIZE (also from a double press on a title, low bits set), SC_RESTORE, SC_CLOSE.
+        for command in [0xF020, 0xF030, 0xF032, 0xF120, 0xF060] {
+            assert!(animates(command), "{command:#x}");
+        }
+        // Moving and sizing are not animated, and the picture must stay live for them.
+        assert!(!animates(0xF010) && !animates(0xF000));
+        assert!(!held());
+        let_animate(0);
+        assert!(held());
     }
 }
