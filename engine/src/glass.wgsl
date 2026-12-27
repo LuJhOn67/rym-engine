@@ -230,6 +230,14 @@ fn fs_scene(v: V) -> @location(0) vec4f {
     let desktop = u.style >= 9.5;
     let st = select(u.style, u.style - 10.0, desktop);
     if (desktop) {
+        // The compositor blurs the desktop; this pass supplies its premultiplied tint.
+        if ((u32(u.cap.w + 0.5) & 32u) != 0u) {
+            var col = vec3f(0.02, 0.025, 0.035);
+            if (st > 3.5) { col = surface_light(); }
+            if (light_bg()) { col = vec3f(0.97, 0.975, 0.985); }
+            let alpha = 0.62;
+            return vec4f(col * alpha, alpha);
+        }
         // RustyFiles-style dark smoked frosted glass over the live desktop/windows behind:
         // blurred & dark-tinted (68-84%) so the live screen shows softly through without ever
         // looking raw/invisible or washing out white text.
