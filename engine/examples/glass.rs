@@ -2,6 +2,7 @@
 //! words (which it bends), with a button, a text field and rain.
 //!
 //! `cargo run -p rym-engine --example glass`
+//! اختبار ويلاند: `env -u DISPLAY cargo run -p rym-engine --example glass -- --wayland-smoke`
 
 use rym_engine::cosmic_text::FontSystem;
 use rym_engine::glass::{self, Glass};
@@ -12,6 +13,7 @@ use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowId};
 
 struct App {
@@ -61,7 +63,7 @@ impl App {
         }
     }
 
-    fn draw(&mut self) {
+    fn draw(&mut self) -> bool {
         let dt = self.last.elapsed().as_secs_f32().min(1.0 / 30.0);
         self.last = Instant::now();
         let k = self.window.scale_factor() as f32;
@@ -110,10 +112,10 @@ impl App {
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
                 self.window.request_redraw();
-                return;
+                return false;
             }
             // Minimized or busy: Windows asks again when it shows.
-            _ => return,
+            _ => return false,
         };
         let view = frame.texture.create_view(&Default::default());
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -122,6 +124,7 @@ impl App {
         self.ui.end();
         self.queue.submit([enc.finish()]);
         self.queue.present(frame);
+        true
     }
 
     fn key(&mut self, key: &winit::event::KeyEvent) {
@@ -152,18 +155,26 @@ impl App {
     }
 }
 
-#[derive(Default)]
-struct Example(Option<App>);
+struct Example {
+    app: Option<App>,
+    wayland_smoke: bool,
+    presented: bool,
+}
 
 impl ApplicationHandler for Example {
     fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.0.is_none() {
-            self.0 = Some(App::new(el));
+        if self.app.is_none() {
+            let app = App::new(el);
+            if self.wayland_smoke {
+                assert!(matches!(app.window.window_handle().unwrap().as_raw(), RawWindowHandle::Wayland(_)));
+                app.window.request_redraw();
+            }
+            self.app = Some(app);
         }
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        let Some(app) = &mut self.0 else { return };
+        let Some(app) = &mut self.app else { return };
         match event {
             WindowEvent::CloseRequested => return el.exit(),
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
@@ -190,7 +201,13 @@ impl ApplicationHandler for Example {
             }
             WindowEvent::ModifiersChanged(m) => app.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => app.key(&event),
-            WindowEvent::RedrawRequested => return app.draw(),
+            WindowEvent::RedrawRequested => {
+                if app.draw() && self.wayland_smoke {
+                    self.presented = true;
+                    el.exit();
+                }
+                return;
+            }
             _ => {}
         }
         app.window.request_redraw();
@@ -198,7 +215,7 @@ impl ApplicationHandler for Example {
 
     // Only rain moves by itself: 60 frames a second while it falls, nothing otherwise.
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        let Some(app) = &mut self.0 else { return };
+        let Some(app) = &mut self.app else { return };
         if !app.rain {
             return el.set_control_flow(ControlFlow::Wait);
         }
@@ -213,5 +230,10 @@ impl ApplicationHandler for Example {
 }
 
 fn main() {
-    EventLoop::new().unwrap().run_app(&mut Example::default()).unwrap();
+    let wayland_smoke = std::env::args_os().any(|arg| arg == "--wayland-smoke");
+    let mut example = Example { app: None, wayland_smoke, presented: false };
+    EventLoop::new().unwrap().run_app(&mut example).unwrap();
+    if wayland_smoke {
+        assert!(example.presented);
+    }
 }
