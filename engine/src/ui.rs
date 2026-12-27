@@ -52,6 +52,8 @@ pub struct Ui {
     buf: [wgpu::Buffer; 3],
     cap: [usize; 3],
     quads: [Vec<Quad>; 3],
+    saved: [Vec<Quad>; 2],
+    images_changed: bool,
     /// The layer being built, and a shift and fade applied to what's added (page transitions).
     pub layer: usize,
     /// A context menu is open: nothing but the menu hovers or takes the click.
@@ -217,6 +219,8 @@ impl Ui {
             buf,
             cap,
             quads: [Vec::new(), Vec::new(), Vec::new()],
+            saved: Default::default(),
+            images_changed: true,
             layer: OVER,
             modal: false,
             menu_card: None,
@@ -394,6 +398,7 @@ impl Ui {
     /// Puts song `id`'s small cover (`THUMB` x `THUMB`, RGBA) into the next tile, in place
     /// of the oldest one; returns the song whose cover that was, if any.
     pub fn put_thumb(&mut self, queue: &wgpu::Queue, id: String, px: &[u8]) -> Option<String> {
+        self.images_changed = true;
         let tile = self.next_thumb;
         self.next_thumb = (tile + 1) % (THUMBS * THUMBS);
         let gone = self.thumb_of.iter().find(|(_, t)| **t == tile).map(|(id, _)| id.clone());
@@ -742,6 +747,18 @@ impl Ui {
         }
         self.layer = layer;
         picked
+    }
+
+    // Atlas writes can change pixels even if all draw commands match.
+    pub(crate) fn layers_unchanged(&mut self, over: bool) -> bool {
+        let mut same = !std::mem::take(&mut self.images_changed) && self.uploads.is_empty();
+        for i in CONTENT..=if over { OVER } else { CONTENT } {
+            if self.saved[i] != self.quads[i] {
+                self.saved[i].clone_from(&self.quads[i]);
+                same = false;
+            }
+        }
+        same
     }
 
     /// Draws `layer`'s quads onto `target` (`size` pixels), over what's there. Letters cut this

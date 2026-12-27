@@ -11,7 +11,7 @@ pub const SHAPES: usize = 8;
 
 /// The numbers `glass.wgsl` reads every frame, in its order (`struct U`).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Uniforms {
     /// The window, in pixels.
     pub screen: [f32; 2],
@@ -106,7 +106,7 @@ pub fn flags(srgb: bool, colour: bool, light: bool) -> f32 {
 }
 
 /// Where each pass may change a pixel this frame: x0, y0, x1, y1 in pixels, all zero for not drawn.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq)]
 pub struct Areas {
     /// The first layer of glass, with its shadow (gone 110 px out).
     pub glass0: [f32; 4],
@@ -118,8 +118,39 @@ pub struct Areas {
     pub text: [f32; 4],
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct Layers {
+    u: Uniforms,
+    areas: Areas,
+    offscreen: bool,
+    capture: usize,
+}
+
+impl Layers {
+    // Only song glow and aurora use progress in fs_scene. The bar keeps the real value.
+    fn scene(self) -> Uniforms {
+        let mut u = self.u;
+        u.mouse = [0.; 2];
+        u.rect = [[0.; 4]; SHAPES];
+        u.info = [[0.; 4]; SHAPES];
+        let flags = u.cap[3] as u32;
+        if (u.style >= 9.5 && u.cap[2] > 0.5) || u.style == 4.0 || flags & 6 != 0 || (u.style == 0.0 && flags & 16 != 0) {
+            u.progress = 0.;
+        }
+        u
+    }
+
+    fn reuse(self, old: Option<Self>, unchanged: bool) -> (bool, bool) {
+        let Some(old) = old.filter(|o| unchanged && o.capture == self.capture) else { return (false, false) };
+        // Offscreen composition overwrites target 0 with the finished frame.
+        (!old.offscreen && old.scene() == self.scene(), old == self)
+    }
+}
+
 /// The glass's textures and pipelines on one device.
 pub struct Glass {
+    current: Uniforms,
+    cached: Option<Layers>,
     /// 0 the background, 1 the panel's text, 2 the cover (for [`ui::Ui::new`]), 3 a 1x1
     /// stand-in, 4 the song bar's text. Write into their textures; don't replace them.
     pub views: [wgpu::TextureView; 6],
@@ -183,6 +214,8 @@ impl Glass {
         // Until `fit` makes the in-between textures, every pass reads the stand-in.
         let first = make_bind((device, &layout, &uniforms, &sampler, &views, &desk_dummy), &views[3]);
         let mut g = Glass {
+            current: Uniforms::default(),
+            cached: None,
             binds: [first.clone(), first.clone(), first],
             targets: [views[3].clone(), views[3].clone()],
             room: [0, 0],
@@ -259,6 +292,7 @@ impl Glass {
     }
 
     fn rebind(&mut self, device: &wgpu::Device) {
+        self.invalidate_layers();
         let parts = (device, &self.layout, &self.uniforms, &self.sampler, &self.views, &self.desk_view);
         self.binds = [make_bind(parts, &self.views[3]), make_bind(parts, &self.targets[0]), make_bind(parts, &self.targets[1])];
     }
@@ -266,6 +300,7 @@ impl Glass {
     /// This frame's numbers and drops (see [`drops::Drops::instances`]).
     pub fn write(&mut self, queue: &wgpu::Queue, u: &Uniforms, drops: &[[f32; 4]]) {
         let drops = &drops[..drops.len().min(drops::MAX_INSTANCES)];
+        self.current = *u;
         self.screen = u.screen;
         self.drop_count = drops.len() as u32;
         self.menu_rect = (u.info[SHAPES - 1][1] == 2.0).then(|| u.rect[SHAPES - 1]);
@@ -303,13 +338,43 @@ impl Glass {
         self.pass(enc, target, &self.binds[2], &[(&self.copy, 0, whole), (&self.glass, 1, areas.glass1), (&self.text, 0, areas.text)]);
     }
 
+    /// Call after in-place writes to the public background, cover or text textures.
+    pub fn invalidate_layers(&mut self) {
+        self.cached = None;
+    }
+
+    /// Use with one persistent Ui and submit each encoded frame in order.
+    /// Capture serial distinguishes updates reusing the same desktop ring slot.
+    pub fn behind_cached(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, ui: &mut ui::Ui, areas: &Areas, capture: usize) {
+        let next = Layers { u: self.current, areas: *areas, offscreen: self.offscreen(), capture };
+        let (scene, all) = next.reuse(self.cached, ui.layers_unchanged(next.offscreen));
+        if !all {
+            if !scene {
+                self.scene(device, queue, enc, ui);
+            }
+            self.compose(device, queue, enc, ui, areas);
+        }
+        self.cached = Some(next);
+    }
+
     /// The first half of a frame: the background, the app's content (which the glass bends),
     /// and the glass.
-    pub fn behind(&self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, ui: &mut ui::Ui, areas: &Areas) {
+    pub fn behind(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, ui: &mut ui::Ui, areas: &Areas) {
+        self.invalidate_layers();
+        self.scene(device, queue, enc, ui);
+        self.compose(device, queue, enc, ui, areas);
+    }
+
+    fn scene(&self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, ui: &mut ui::Ui) {
         let whole = [0.0, 0.0, self.screen[0], self.screen[1]];
         let room = [self.room[0] as f32, self.room[1] as f32];
         self.pass(enc, &self.targets[0], &self.binds[0], &[(&self.scene, 0, whole)]);
         ui.render(device, queue, enc, &self.targets[0], room, ui::CONTENT);
+    }
+
+    fn compose(&self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, ui: &mut ui::Ui, areas: &Areas) {
+        let whole = [0.0, 0.0, self.screen[0], self.screen[1]];
+        let room = [self.room[0] as f32, self.room[1] as f32];
         self.pass(enc, &self.targets[1], &self.binds[1], &[(&self.copy, 0, whole), (&self.glass, 0, areas.glass0), (&self.bar, 0, areas.bar)]);
         if !self.offscreen() {
             return;
@@ -477,6 +542,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn static_layers_follow_the_inputs_of_each_pass() {
+        let a = Layers { u: Uniforms { style: 4., ..Default::default() }, areas: Areas::default(), offscreen: false, capture: 7 };
+        let full = (false, false);
+        assert_eq!(a.reuse(None, true), full);
+        assert_eq!(a.reuse(Some(a), true), (true, true));
+        assert_eq!(a.reuse(Some(a), false), full);
+        assert_eq!(Layers { capture: 8, ..a }.reuse(Some(a), true), full);
+        let mut b = a;
+        b.u.mouse[0] += 3.;
+        assert_eq!(b.reuse(Some(a), true), (true, false));
+        b.u.screen[0] += 1.;
+        assert_eq!(b.reuse(Some(a), true), full);
+        let composed = Layers { offscreen: true, ..a };
+        assert_eq!(composed.reuse(Some(composed), true), (false, true));
+        assert_eq!(a.reuse(Some(composed), true), full);
+        let mut glow = a;
+        glow.u.style = 0.;
+        glow.u.cap = [0.; 4];
+        let mut next = glow;
+        next.u.progress += 0.1;
+        assert_eq!(next.reuse(Some(glow), true), full);
+    }
+
+    #[test]
     fn the_numbers_are_the_size_and_order_the_shader_reads() {
         assert_eq!(size_of::<Uniforms>(), 352);
         assert_eq!(std::mem::offset_of!(Uniforms, cap), 64);
@@ -494,6 +583,61 @@ mod tests {
         assert_eq!(flags(true, false, false), 3.0);
         assert_eq!(flags(false, false, true), 6.0);
         assert_eq!(flags(true, false, true), 7.0);
+    }
+
+    /// How long a frame takes with and without reusing the layers, on this computer's card.
+    /// `cargo test --release bench_frames -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_frames() {
+        const W: u32 = 2560;
+        const H: u32 = 1440;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let options = wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() };
+        let adapter = pollster::block_on(instance.request_adapter(&options)).expect("a graphics card");
+        println!("{} ({:?}), {W}x{H}", adapter.get_info().name, adapter.get_info().backend);
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let blank = || texture(&device, &queue, 1, 1, wgpu::TextureFormat::Rgba8Unorm, &[90, 60, 140, 255]);
+        let mut glass = Glass::new(&device, &queue, format, [W, H], [blank(), blank(), blank(), blank()]);
+        glass.fit(&device, W, H);
+        let mut ui = ui::Ui::new(&device, format, &glass.views[2]);
+        let mut u = Uniforms { screen: [W as f32, H as f32], bg: [1.0, 1.0], k: 1.0, band: 24.0, bend: 40.0, blur: 6.0, cap: [0.0, 0.0, 0.0, flags(true, true, false)], ..Default::default() };
+        (u.rect[0], u.info[0]) = ([80.0, 80.0, 900.0, 1200.0], [28.0, 0.0, 0.0, 0.0]);
+        (u.rect[1], u.info[1]) = ([1040.0, 1240.0, 1440.0, 140.0], [70.0, 0.0, 0.0, 0.0]);
+        let whole = [0.0, 0.0, W as f32, H as f32];
+        let areas = Areas { glass0: whole, bar: u.rect[1], ..Default::default() };
+        let size = wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 };
+        let target = device.create_texture(&wgpu::TextureDescriptor { label: None, size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[] });
+        let view = target.create_view(&Default::default());
+        let mut run = |name: &str, cached: bool, change: &dyn Fn(&mut Uniforms, u32)| {
+            let mut frame = |i: u32| {
+                change(&mut u, i);
+                ui.begin(1.0);
+                for row in 0..14 {
+                    ui.rect([120.0, 140.0 + row as f32 * 76.0, 800.0, 64.0], 16.0, [1.0, 1.0, 1.0, 0.08]);
+                }
+                glass.write(&queue, &u, &[]);
+                let mut enc = device.create_command_encoder(&Default::default());
+                if cached {
+                    glass.behind_cached(&device, &queue, &mut enc, &mut ui, &areas, 0);
+                } else {
+                    glass.behind(&device, &queue, &mut enc, &mut ui, &areas);
+                }
+                glass.onto(&device, &queue, &mut enc, &mut ui, &areas, &view);
+                ui.end();
+                queue.submit([enc.finish()]);
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            };
+            (0..30).for_each(&mut frame);
+            let t = std::time::Instant::now();
+            (30..330).for_each(&mut frame);
+            println!("{name:<34} {:.3} ms", t.elapsed().as_secs_f64() * 1000.0 / 300.0);
+        };
+        run("old: every pass every frame", false, &|_, _| {});
+        run("new: nothing changed", true, &|_, _| {});
+        run("new: the mouse moves", true, &|u, i| u.mouse = [i as f32 * 3.0, 700.0]);
+        run("new: song plays (scene moves)", true, &|u, i| u.progress = i as f32 / 1000.0);
     }
 
     /// A chosen theme's background is what the window is painted with, in its own colour.
@@ -524,7 +668,7 @@ mod tests {
         let mut u = Uniforms { screen: [W as f32, H as f32], tint: rgb(bg), cap: [0.0, 0.0, 0.0, flags(true, true, false) + THEMED], deco: [rgb(panel), rgb(ink), 0.0, FLAT + HARD_SHADOW], ..Default::default() };
         (u.rect[0], u.info[0]) = ([60.0, 50.0, 100.0, 60.0], [0.0, 0.0, 0.0, 0.0]);
         let areas = Areas { glass0: [0.0, 0.0, W as f32, H as f32], ..Default::default() };
-        let mut shoot = |glass: &mut Glass| {
+        let mut shoot = |glass: &mut Glass, cached: bool| {
             ui.begin(1.0);
             glass.write(&queue, &u, &[]);
             let size = wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 };
@@ -532,7 +676,11 @@ mod tests {
             let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (W * H * 4) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
             let view = target.create_view(&Default::default());
             let mut enc = device.create_command_encoder(&Default::default());
-            glass.behind(&device, &queue, &mut enc, &mut ui, &areas);
+            if cached {
+                glass.behind_cached(&device, &queue, &mut enc, &mut ui, &areas, 0);
+            } else {
+                glass.behind(&device, &queue, &mut enc, &mut ui, &areas);
+            }
             glass.onto(&device, &queue, &mut enc, &mut ui, &areas, &view);
             ui.end();
             enc.copy_texture_to_buffer(target.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &read, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 4), rows_per_image: None } }, size);
@@ -546,16 +694,18 @@ mod tests {
             let got = p.get_pixel(x, y).0;
             assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 4), "at {x},{y}: {got:?} is not {want:?}");
         };
-        let flat = shoot(&mut glass);
+        let flat = shoot(&mut glass, false);
+        assert_eq!(flat, shoot(&mut glass, true));
+        assert_eq!(flat, shoot(&mut glass, true));
         near(&flat, 110, 80, panel);
         near(&flat, 61, 80, ink);
         near(&flat, 20, 80, bg);
         assert!(flat.get_pixel(163, 112).0[0] < bg[0] - 30, "a hard shadow below and to the right: {:?}", flat.get_pixel(163, 112).0);
         near(&flat, 169, 119, bg);
         glass.set_pattern(&device, &queue, Some((2, 2, &[200, 30, 30, 255].repeat(4))));
-        near(&shoot(&mut glass), 20, 80, [200, 30, 30]);
+        near(&shoot(&mut glass, true), 20, 80, [200, 30, 30]);
         glass.set_pattern(&device, &queue, None);
-        near(&shoot(&mut glass), 20, 80, bg);
+        near(&shoot(&mut glass, true), 20, 80, bg);
     }
 
     /// NieR's background: paper with a fine grid, sighting rings and a red square at their
