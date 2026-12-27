@@ -11,7 +11,7 @@ cargo run --release -p rym-engine --example glass
 من برنامج ثاني:
 
 ```toml
-rym-engine = { path = "../rym-engine/engine" }
+rym-engine = { git = "https://github.com/LuJhOn67/rym-engine" }
 ```
 
 الفريم: `Glass::write` بعدين `Glass::behind` بعدين `Glass::onto` على صورة الشاشة، وبالأخير `Ui::end`.
