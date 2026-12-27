@@ -5,7 +5,7 @@
 //! Letters come from cosmic-text (shaping, Arabic, right to left) and are cut once into a
 //! glyph atlas: one texture holding every letter drawn so far.
 
-use cosmic_text::{Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, Wrap};
+use cosmic_text::{Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, Weight, Wrap};
 use std::collections::HashMap;
 
 /// The atlas's side, in pixels. When it fills up it is emptied and letters are cut again.
@@ -96,7 +96,9 @@ pub struct Ui {
     /// True if the atlas ran out of room mid-frame; cleared at the start of the next frame.
     pub atlas_full: bool,
     swash: SwashCache,
-    layouts: HashMap<(String, u32), Buffer>,
+    layouts: HashMap<(String, u32, bool), Buffer>,
+    /// Text drawn and measured while this is set is bold.
+    pub bold: bool,
     /// The widgets' rectangles last frame: a click there is the UI's, not the scene's.
     last_rects: Vec<[f32; 4]>,
     rects: Vec<[f32; 4]>,
@@ -231,6 +233,7 @@ impl Ui {
             atlas_full: false,
             swash: SwashCache::new(),
             layouts: HashMap::new(),
+            bold: false,
             last_rects: Vec::new(),
             rects: Vec::new(),
             active: None,
@@ -432,7 +435,7 @@ impl Ui {
     /// `text` laid out once at `size` (logical pixels) and kept; at most 512 kept.
     fn layout(&mut self, fonts: &mut FontSystem, text: &str, size: f32) -> &Buffer {
         let px = size * self.k;
-        let key = (text.to_string(), px.to_bits());
+        let key = (text.to_string(), px.to_bits(), self.bold);
         if !self.layouts.contains_key(&key) {
             if self.layouts.len() > 512 {
                 self.layouts.clear();
@@ -440,7 +443,8 @@ impl Ui {
             let mut buf = Buffer::new(fonts, Metrics::new(px, px * 1.3));
             buf.set_wrap(Wrap::None);
             buf.set_size(None, None);
-            buf.set_text(text, &Attrs::new().family(Family::Name(self.font)), Shaping::Advanced, None);
+            let weight = if self.bold { Weight::BOLD } else { Weight::NORMAL };
+            buf.set_text(text, &Attrs::new().family(Family::Name(self.font)).weight(weight), Shaping::Advanced, None);
             buf.shape_until_scroll(fonts, false);
             self.layouts.insert(key.clone(), buf);
         }
