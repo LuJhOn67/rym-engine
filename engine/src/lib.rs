@@ -7,6 +7,8 @@ pub mod capture;
 pub mod drops;
 pub mod glass;
 pub mod gpu;
+#[cfg(target_os = "linux")]
+mod linux;
 pub mod ui;
 pub mod win;
 

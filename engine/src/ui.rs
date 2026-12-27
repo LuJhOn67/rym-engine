@@ -976,22 +976,12 @@ fn apply_field_edit(text: &mut String, caret: &mut usize, anchor: &mut usize, in
     copied
 }
 
-#[cfg(windows)]
 pub fn copy_text(s: &str) {
     crate::win::copy_text_to_clipboard(s);
 }
 
-#[cfg(windows)]
 pub fn paste_text() -> Option<String> {
     crate::win::paste_text_from_clipboard()
-}
-
-#[cfg(not(windows))]
-pub fn copy_text(_s: &str) {}
-
-#[cfg(not(windows))]
-pub fn paste_text() -> Option<String> {
-    None
 }
 
 /// `svg` drawn `px` square; its alpha as a mask.

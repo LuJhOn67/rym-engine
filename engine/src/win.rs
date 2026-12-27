@@ -402,13 +402,20 @@ mod imp {
         pub fn set_acrylic(&self, _on: bool) {}
         pub fn update(&mut self, _playing: bool, _frac: f32) {}
     }
+    #[cfg(target_os = "linux")]
+    pub use crate::linux::{copy_rgba_to_clipboard, copy_text_to_clipboard, paste_text_from_clipboard, working_set};
+
+    #[cfg(not(target_os = "linux"))]
     pub fn copy_rgba_to_clipboard(_rgba: &[u8], _w: u32, _h: u32) -> bool {
         false
     }
+    #[cfg(not(target_os = "linux"))]
     pub fn copy_text_to_clipboard(_s: &str) {}
+    #[cfg(not(target_os = "linux"))]
     pub fn working_set() -> usize {
         0
     }
+    #[cfg(not(target_os = "linux"))]
     pub fn paste_text_from_clipboard() -> Option<String> {
         None
     }

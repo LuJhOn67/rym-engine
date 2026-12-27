@@ -19,6 +19,9 @@ winit = "0.30.13"
 # The rain's preview picture (drops.rs).
 image = { version = "0.25", default-features = false, features = ["png"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
+
 # Desktop capture for the glass (Windows): DXGI Desktop Duplication on a Direct3D 11 device, shared
 # with wgpu's Direct3D 12 device. The same `windows` version wgpu-hal uses, so the COM types are one.
 [target.'cfg(windows)'.dependencies.windows]
