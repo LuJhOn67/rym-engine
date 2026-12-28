@@ -235,7 +235,8 @@ fn fs_scene(v: V) -> @location(0) vec4f {
             var col = vec3f(0.02, 0.025, 0.035);
             if (st > 3.5) { col = surface_light(); }
             if (light_bg()) { col = vec3f(0.97, 0.975, 0.985); }
-            let alpha = 0.62;
+            // `cap.x` is how solid the app wants this tint; 0 (an older app) keeps the old value.
+            let alpha = select(0.62, u.cap.x, u.cap.x > 0.0);
             return vec4f(col * alpha, alpha);
         }
         // RustyFiles-style dark smoked frosted glass over the live desktop/windows behind:

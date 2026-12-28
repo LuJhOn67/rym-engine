@@ -35,9 +35,16 @@ where
         desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
         wgpu::Instance::new(desc.with_env())
     };
-    let preferred = if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::all() };
+    // One backend first: trying them all also starts OpenGL, whose memory stays for good.
+    let preferred = if cfg!(windows) {
+        wgpu::Backends::DX12
+    } else if cfg!(target_os = "linux") {
+        wgpu::Backends::VULKAN
+    } else {
+        wgpu::Backends::all()
+    };
     let mut instance = make_instance(preferred);
-    let mut surface = instance.create_surface(window.clone()).unwrap();
+    let mut surface = instance.create_surface(window.clone()).ok();
     let pick = |inst: &wgpu::Instance, surf: &wgpu::Surface<'static>, fallback: bool| {
         pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: Some(surf),
@@ -46,23 +53,23 @@ where
         }))
         .ok()
     };
-    let adapter = if force_sw {
-        pick(&instance, &surface, true)
-    } else {
-        pick(&instance, &surface, false).or_else(|| pick(&instance, &surface, true))
-    };
-    let adapter = match adapter {
+    let found = surface.as_ref().and_then(|surf| {
+        if force_sw { pick(&instance, surf, true) } else { pick(&instance, surf, false).or_else(|| pick(&instance, surf, true)) }
+    });
+    let adapter = match found {
         Some(a) => a,
         None => {
             let fallback_inst = make_instance(wgpu::Backends::all());
-            surface = fallback_inst.create_surface(window.clone()).unwrap();
-            let found = pick(&fallback_inst, &surface, false)
-                .or_else(|| pick(&fallback_inst, &surface, true))
+            let surf = fallback_inst.create_surface(window.clone()).unwrap();
+            let found = pick(&fallback_inst, &surf, false)
+                .or_else(|| pick(&fallback_inst, &surf, true))
                 .expect("no graphics or software adapter");
             instance = fallback_inst;
+            surface = Some(surf);
             found
         }
     };
+    let surface = surface.expect("an adapter was picked for it");
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("no graphics device");
     let mut config = surface.get_default_config(&adapter, width.max(1), height.max(1)).unwrap();
     let caps = surface.get_capabilities(&adapter);
