@@ -98,11 +98,21 @@ pub const EDGES: f32 = 8.0;
 
 /// Added to [`flags`]: the background is a chosen theme's, sent in `Uniforms::tint`.
 pub const THEMED: f32 = 16.0;
+/// The compositor draws the desktop behind this surface.
+pub const COMPOSITOR_DESKTOP: f32 = 32.0;
+/// Hyprland's glass compositor is active for this window.
+pub const HYPRLAND_GLASS: f32 = 64.0;
 
 /// `Uniforms::cap[3]`: 1 = sRGB surface, 2 = no colour in the background, 4 = light background
 /// (and [`EDGES`]).
 pub fn flags(srgb: bool, colour: bool, light: bool) -> f32 {
     ((srgb as u32) | (!colour as u32) << 1 | (light as u32) << 2) as f32
+}
+
+fn uses_hypr_clear(u: &Uniforms) -> bool {
+    let flags = (u.cap[3] + 0.5) as u32;
+    u.style >= 9.5 && u.style < 10.5 && u.cap[2] <= 0.5
+        && flags & (32 | 64 | 4) == (32 | 64) && ((u.deco[3] + 0.5) as u32 & 1) == 0
 }
 
 /// Where each pass may change a pixel this frame: x0, y0, x1, y1 in pixels, all zero for not drawn.
@@ -169,6 +179,7 @@ pub struct Glass {
     scene: wgpu::RenderPipeline,
     copy: wgpu::RenderPipeline,
     glass: wgpu::RenderPipeline,
+    glass_hypr: wgpu::RenderPipeline,
     text: wgpu::RenderPipeline,
     bar: wgpu::RenderPipeline,
     /// The visible drops: one quad each.
@@ -206,6 +217,7 @@ impl Glass {
         let pipeline = |fs: &str, blend| screen_pipeline(device, &pl, &shader, format, fs, blend);
         let over = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
         let (scene, copy, glass, text) = (pipeline("fs_scene", None), pipeline("fs_copy", None), pipeline("fs_glass", over), pipeline("fs_text", over));
+        let glass_hypr = pipeline("fs_glass", None);
         let bar = pipeline("fs_bar", over);
         let (menu_blur, menu) = (pipeline("fs_menu_blur", None), pipeline("fs_menu", over));
         let bead = bead_pipeline(device, &pl, &shader, format);
@@ -229,6 +241,7 @@ impl Glass {
             scene,
             copy,
             glass,
+            glass_hypr,
             text,
             bar,
             bead,
@@ -335,7 +348,12 @@ impl Glass {
     /// The last pass over the glass: the second layer and the panel's text.
     fn front(&self, enc: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, areas: &Areas) {
         let whole = [0.0, 0.0, self.screen[0], self.screen[1]];
-        self.pass(enc, target, &self.binds[2], &[(&self.copy, 0, whole), (&self.glass, 1, areas.glass1), (&self.text, 0, areas.text)]);
+        let glass = if self.hypr_clear() { &self.glass_hypr } else { &self.glass };
+        self.pass(enc, target, &self.binds[2], &[(&self.copy, 0, whole), (glass, 1, areas.glass1), (&self.text, 0, areas.text)]);
+    }
+
+    fn hypr_clear(&self) -> bool {
+        uses_hypr_clear(&self.current)
     }
 
     /// Call after in-place writes to the public background, cover or text textures.
@@ -375,7 +393,8 @@ impl Glass {
     fn compose(&self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, ui: &mut ui::Ui, areas: &Areas) {
         let whole = [0.0, 0.0, self.screen[0], self.screen[1]];
         let room = [self.room[0] as f32, self.room[1] as f32];
-        self.pass(enc, &self.targets[1], &self.binds[1], &[(&self.copy, 0, whole), (&self.glass, 0, areas.glass0), (&self.bar, 0, areas.bar)]);
+        let glass = if self.hypr_clear() { &self.glass_hypr } else { &self.glass };
+        self.pass(enc, &self.targets[1], &self.binds[1], &[(&self.copy, 0, whole), (glass, 0, areas.glass0), (&self.bar, 0, areas.bar)]);
         if !self.offscreen() {
             return;
         }
@@ -539,6 +558,27 @@ pub fn texture(device: &wgpu::Device, queue: &wgpu::Queue, w: u32, h: u32, forma
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn transparent_hypr_pipeline_is_selected_only_for_its_supported_mode() {
+        let mut u = Uniforms { style: 10.0, cap: [0.4, 0.0, 0.0, 32.0 + 64.0], ..Default::default() };
+        assert!(uses_hypr_clear(&u));
+        u.cap[3] -= 64.0;
+        assert!(!uses_hypr_clear(&u));
+        u.cap[3] = 64.0;
+        assert!(!uses_hypr_clear(&u));
+        u.cap[3] = 32.0;
+        u.cap[3] += 64.0 + 4.0;
+        assert!(!uses_hypr_clear(&u));
+        u.cap[3] -= 4.0;
+        u.style = 14.0;
+        assert!(!uses_hypr_clear(&u));
+        u.style = 10.0;
+        u.deco[3] = FLAT;
+        assert!(!uses_hypr_clear(&u));
+        u.deco[3] = 0.0;
+        u.cap[2] = 1.0;
+        assert!(!uses_hypr_clear(&u));
+    }
     use super::*;
 
     #[test]
@@ -760,6 +800,57 @@ mod tests {
             let beside = picture.get_pixel(centre.0 + 3, H / 5 + 3).0;
             assert!(line[0].abs_diff(beside[0]) > 8, "a line: {line:?} beside {beside:?}");
         }
+    }
+
+    #[test]
+    fn hypr_glass_preserves_background_alpha_and_blurs_content() {
+        const W: u32 = 256;
+        const H: u32 = 128;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else { return };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default())) else { return };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let blank = || texture(&device, &queue, 1, 1, wgpu::TextureFormat::Rgba8Unorm, &[0; 4]);
+        let mut glass = Glass::new(&device, &queue, format, [W, H], [blank(), blank(), blank(), blank()]);
+        let mut ui = ui::Ui::new(&device, format, &glass.views[2]);
+        let size = wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 };
+        let areas = Areas { glass0: [0.0, 0.0, W as f32, H as f32], glass1: [0.0, 0.0, W as f32, H as f32], ..Default::default() };
+        let mut shoot = |hypr: bool, line: bool, drop: bool| {
+            ui.begin(1.0);
+            ui.layer = ui::CONTENT;
+            if line { ui.rect([128.0, 35.0, 2.0, 58.0], 0.0, [1.0; 4]); }
+            let mut u = Uniforms { screen: [W as f32, H as f32], style: 10.0, blur: 8.0, bend: 0.0,
+                cap: [0.4, 0.0, 0.0, flags(true, true, false) + 32.0 + if hypr { 64.0 } else { 0.0 }], ..Default::default() };
+            (u.rect[0], u.info[0]) = ([32.0, 16.0, 192.0, 96.0], [8.0, 0.0, 0.0, 0.0]);
+            (u.rect[1], u.info[1]) = ([170.0, 24.0, 36.0, 36.0], [8.0, 1.0, 0.0, 0.0]);
+            let drops: &[[f32; 4]] = if drop { &[[10.0, 10.0, 5.0, 1.0]] } else { &[] };
+            glass.write(&queue, &u, drops);
+            let target = device.create_texture(&wgpu::TextureDescriptor { label: None, size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[] });
+            let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (W * H * 4) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+            let mut enc = device.create_command_encoder(&Default::default());
+            glass.behind(&device, &queue, &mut enc, &mut ui, &areas);
+            glass.onto(&device, &queue, &mut enc, &mut ui, &areas, &target.create_view(&Default::default()));
+            ui.end();
+            enc.copy_texture_to_buffer(target.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &read, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 4), rows_per_image: None } }, size);
+            queue.submit([enc.finish()]);
+            read.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            image::RgbaImage::from_raw(W, H, read.slice(..).get_mapped_range().unwrap().to_vec()).unwrap()
+        };
+        let clear = shoot(true, false, false);
+        let line = shoot(true, true, false);
+        let original = shoot(false, false, false);
+        let offscreen = shoot(true, false, true);
+        assert!((98..=106).contains(&clear.get_pixel(70, 64).0[3]), "transparent center: {:?}", clear.get_pixel(70, 64));
+        assert!((98..=106).contains(&clear.get_pixel(188, 42).0[3]), "second pane alpha: {:?}", clear.get_pixel(188, 42));
+        assert!(clear.get_pixel(166, 42).0[3] > clear.get_pixel(70, 64).0[3], "second pane shadow is missing");
+        assert!(original.get_pixel(70, 64).0[3] > 220, "original branch remains opaque");
+        assert!(line.get_pixel(128, 64).0[3] < 240, "a sharp line leaked through the blurred pane");
+        assert!(line.get_pixel(128, 64).0[3] > clear.get_pixel(128, 64).0[3], "test line was not drawn");
+        assert_eq!(clear.get_pixel(70, 64), offscreen.get_pixel(70, 64), "the offscreen path changed the pane");
+        let error = pollster::block_on(scope.pop());
+        assert!(error.is_none(), "{error:?}");
     }
 
     /// A whole frame with no window: a panel of glass, then the same with one drop in a corner,

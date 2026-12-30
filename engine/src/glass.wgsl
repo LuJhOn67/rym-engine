@@ -81,7 +81,7 @@ fn hash(p: vec2f) -> f32 {
 // blends vivid cover tint + soft opposing corner color pools with zero readable cover text,
 // plus optional bass-reactive Liquid Aurora motion when `u.surface > 0.001`.
 // The flags the window sends in `cap.w`: 1 = sRGB surface, 2 = song colour off, 4 = light background,
-// 8 = the window has edges (not maximized or full screen), 16 = the background is a theme's (in `u.tint`).
+// 8 = edged window, 16 = themed background, 32 = compositor desktop, 64 = Hyprland glass.
 fn surface_is_srgb() -> bool {
     return (u32(u.cap.w + 0.5) & 1u) != 0u;
 }
@@ -380,6 +380,23 @@ fn blurred(p: vec2f, r: f32) -> vec3f {
     return acc / 20.0;
 }
 
+fn under4(p: vec2f) -> vec4f {
+    let q = clamp(p, vec2f(0.5), max(u.screen - vec2f(0.5), vec2f(0.5)));
+    return textureSampleLevel(under_t, samp, q / vec2f(textureDimensions(under_t)), 0.0);
+}
+
+fn blurred4(p: vec2f, r: f32) -> vec4f {
+    if (r < 0.5) { return under4(p); }
+    var acc = vec4f(0.0);
+    for (var i = 0; i < 20; i++) {
+        let fi = f32(i);
+        let a = fi * 2.39996;
+        let o = vec2f(cos(a), sin(a)) * r * sqrt((fi + 0.5) / 20.0);
+        acc += under4(p + o);
+    }
+    return acc / 20.0;
+}
+
 // Signed distance to a rounded rectangle: below 0 inside, above 0 outside.
 fn rounded(p: vec2f, r4: vec4f, radius: f32) -> f32 {
     let c = r4.xy + r4.zw * 0.5;
@@ -450,6 +467,22 @@ fn fs_copy(v: V) -> @location(0) vec4f {
 fn fs_glass(v: V) -> @location(0) vec4f {
     let p = v.pos.xy;
     let d = sd(p, v.layer);
+    let desktop = u.style >= 9.5;
+    let st = select(u.style, u.style - 10.0, desktop);
+    let screen = desktop && u.cap.z > 0.5 && v.layer == 0u;
+    let hypr_clear = desktop && st < 0.5 && u.cap.z <= 0.5
+        && (u32(u.cap.w + 0.5) & 96u) == 96u && !light_bg() && !effect(1u);
+    var hypr_base = vec4f(0.0);
+    if (hypr_clear) {
+        hypr_base = textureLoad(under_t, vec2i(p), 0);
+        if (d > -0.5 && d <= 110.0) {
+            let ds = sd(p - vec2f(0.0, 10.0), v.layer);
+            let shadow = 0.28 * exp(-max(ds, 0.0) / 18.0);
+            hypr_base = vec4f(hypr_base.rgb * (1.0 - shadow), shadow + hypr_base.a * (1.0 - shadow));
+        }
+        if (d > 110.0) { discard; }
+        if (d > 0.5) { return hypr_base; }
+    }
     if (effect(1u)) {
         var pane = flat_pane(d, sd(p - vec2f(6.0 * u.k), v.layer), v.layer == 1u);
         if (d <= 0.5) {
@@ -500,10 +533,30 @@ fn fs_glass(v: V) -> @location(0) vec4f {
         }
     }
     let shift = bevel + lens;
-    let desktop = u.style >= 9.5;
-    let st = select(u.style, u.style - 10.0, desktop);
     // The first layer of glass bends the live screen behind the window; the second reads the first.
-    let screen = desktop && u.cap.z > 0.5 && v.layer == 0u;
+    if (hypr_clear) {
+        var glass = blurred4(p + shift, glass_blur);
+        if (curve > 0.0 && !inner) {
+            glass.r = blurred4(p + shift + bevel * u.disp, glass_blur).r;
+            glass.b = blurred4(p + shift - bevel * u.disp, glass_blur).b;
+        }
+        glass = vec4f(glass.rgb * 0.75, glass.a);
+        let rim = 0.18 * smoothstep(2.6 * u.k, 0.0, depth);
+        glass = vec4f(glass.rgb * (1.0 - rim) + vec3f(rim), rim + glass.a * (1.0 - rim));
+        var glow = 0.0;
+        for (var i = 0u; i < SHAPES; i++) {
+            if (u.info[i].y == f32(v.layer) && rounded(p, u.rect[i], u.info[i].x) < 0.0) {
+                glow = max(glow, 0.12 * u.info[i].w);
+            }
+        }
+        let m = distance(p, u.mouse);
+        glow = clamp(glow + 0.08 * exp(-(m * m) / (2.0 * 110.0 * 110.0)), 0.0, 1.0);
+        glass = vec4f(glass.rgb * (1.0 - glow) + vec3f(glow), glow + glass.a * (1.0 - glow));
+        let mark = icon(p, v.layer);
+        glass = vec4f(mix(glass.rgb, vec3f(1.0), mark), mix(glass.a, 1.0, mark));
+        glass = vec4f(min(glass.rgb, vec3f(glass.a)), glass.a);
+        return mix(hypr_base, glass, clamp(0.5 - d, 0.0, 1.0));
+    }
     // Solid styles read nothing behind: a dark grey, or the cover's colour darkened.
     var col: vec3f;
     if (st > 3.5) {
@@ -565,7 +618,8 @@ fn fs_glass(v: V) -> @location(0) vec4f {
     // The pointer lights the glass under it.
     let m = distance(p, u.mouse);
     col += 0.08 * exp(-(m * m) / (2.0 * 110.0 * 110.0));
-    col = mix(col, vec3f(1.0), icon(p, v.layer));
+    let icon_mask = icon(p, v.layer);
+    col = mix(col, vec3f(1.0), icon_mask);
     var a = clamp(0.5 - d, 0.0, 1.0);
     // Keep desktop glass capsules crisp and consistent whether live Reflections is on or off.
     if (screen) {
